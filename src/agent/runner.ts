@@ -6173,7 +6173,7 @@ export class AgentRunner extends EventEmitter {
     // the upstream catalog does not list (the local `[1m]` ids are exactly
     // that shape) would otherwise drop to the 200k default — reporting
     // /session context use against a fifth of the real window and handing
-    // SessionCompactor a window small enough to compact far too early.
+    // nightly session compaction a window small enough to compact far too early.
     return models.find((m) => m.id === modelId)?.contextWindow
       ?? (this.gatewayConfig.gateway.models ?? DEFAULT_MODELS).find((m) => m.id === modelId)?.contextWindow
       ?? (requireKnown ? 0 : DEFAULT_CONTEXT_WINDOW);

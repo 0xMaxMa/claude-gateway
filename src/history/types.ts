@@ -2,7 +2,7 @@
  * Canonical channel list — the SINGLE source of truth for the
  * 'telegram' | 'discord' | 'line' | 'slack' union that used to be
  * hand-copied into ~10 files (session/process.ts, agent/runner.ts,
- * api/router.ts, session/compactor.ts, agent/builtin-commands.ts,
+ * api/router.ts, agent/builtin-commands.ts,
  * cli-viewer/pairing-store.ts, ui/cli-viewer-ui.ts, ...).
  *
  * That duplication is exactly what caused three real bugs when Slack was

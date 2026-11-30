@@ -14,7 +14,7 @@ test('container resume survives gateway restart and explicitly falls back after 
  try {
   const first=await new AgentCliSessions(store).resolveContainer('s',agent);
   expect(first.resume).toBe(false);
-  (containerNode as jest.Mock).mockResolvedValueOnce('present').mockResolvedValueOnce('missing');
+  (containerNode as jest.Mock).mockResolvedValueOnce('42').mockResolvedValueOnce('-1');
   expect(await new AgentCliSessions(store).resolveContainer('s',agent)).toEqual({id:first.id,resume:true});
   const next=await new AgentCliSessions(store).resolveContainer('s',agent);
   expect(next).toMatchObject({resume:false,fallback:'TRANSCRIPT_UNAVAILABLE'});
@@ -55,6 +55,9 @@ test('the container probe actually executes and refuses to resume an oversized t
   const dir=join(root,'projects','-workspace');mkdirSync(dir,{recursive:true});
   writeFileSync(join(dir,first.id+'.jsonl'),'{"type":"user","message":{"content":"small"}}\n');
   expect(await sessions.resolveContainer('s',agent)).toEqual({id:first.id,resume:true});
+  // Past the byte trigger but under the limit: compact first, in the container like the host.
+  appendFileSync(join(dir,first.id+'.jsonl'),JSON.stringify({type:'user',message:{content:'c'.repeat(7*1024*1024)}})+'\n');
+  expect(await sessions.resolveContainer('s',agent)).toEqual({id:first.id,resume:true,compact:true});
   appendFileSync(join(dir,first.id+'.jsonl'),JSON.stringify({type:'user',message:{content:'x'.repeat(11*1024*1024)}})+'\n');
   const next=await sessions.resolveContainer('s',agent);
   expect(next).toMatchObject({resume:false,fallback:'TRANSCRIPT_TOO_LARGE'});

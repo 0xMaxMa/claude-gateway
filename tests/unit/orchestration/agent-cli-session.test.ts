@@ -158,10 +158,67 @@ describe('AgentCliSessions', () => {
     appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: big } }) + '\n');
     expect(statSync(file).size).toBeGreaterThan(15 * 1024 * 1024);
     expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
-    // This turn's own images ride in the same request and count against the limit.
-    // Images that alone fill the limit would not fit a fresh session either: they do not reset it.
-    expect(sessions.resolve('session-a', cwd, false, 9 * 1024 * 1024)).toEqual({ id: first.id, resume: true });
-    expect(sessions.resolve('session-a', cwd, false, 4 * 1024 * 1024)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+    // This turn's own images ride in the same request and count toward the byte trigger.
+    expect(sessions.resolve('session-a', cwd, false, 4 * 1024 * 1024)).toEqual({ id: first.id, resume: true, compact: true });
+    // Images that alone fill the limit would not fit a fresh session either: after compaction they do not reset it.
+    expect(sessions.resolve('session-a', cwd, false, 9 * 1024 * 1024, true)).toEqual({ id: first.id, resume: true });
+    // A compaction that left the turn still over the limit is the one case that resets.
+    expect(sessions.resolve('session-a', cwd, false, 4 * 1024 * 1024, true)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+  });
+
+  it('asks for native compaction once the resumed context passes the byte trigger, before the hard limit', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'i'.repeat(6 * 1024 * 1024) } }) + '\n');
+    // Under the hard limit the compact request still fits: compact, never reset.
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true, compact: true });
+    // /compact is the compaction itself, so it never asks for another.
+    expect(sessions.resolve('session-a', cwd, true)).toEqual({ id: first.id, resume: true });
+    // The re-check after a compaction resumes as long as the turn fits.
+    expect(sessions.resolve('session-a', cwd, false, 0, true)).toEqual({ id: first.id, resume: true });
+  });
+
+  it('compacts only when the transcript holds something to remove, not for a turn\'s own images', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    written.push(writeTranscript(cwd, first.id));
+    // A freshly compacted transcript (a short summary) plus a turn with ~7 MiB of images:
+    // compacting again would only summarise the summary, and the request still fits.
+    expect(sessions.resolve('session-a', cwd, false, 7 * 1024 * 1024)).toEqual({ id: first.id, resume: true });
+  });
+
+  it('does not retry a failed byte-triggered compaction until the transcript has grown again', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'f'.repeat(6.5 * 1024 * 1024) } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true, compact: true });
+    sessions.compactionFailed(first.id);
+    // Fenced: the turn still fits, so it resumes without paying for the same failure again.
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
+    // Grown by another MiB: worth one more try.
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'g'.repeat(1024 * 1024) } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true, compact: true });
+    sessions.compactionFailed(first.id);
+    // A later compaction from anywhere (here /compact, written as a boundary) lifts the fence.
+    appendFileSync(file, JSON.stringify({ type: 'system', subtype: 'compact_boundary' }) + '\n'
+      + JSON.stringify({ type: 'user', message: { role: 'user', content: 'h'.repeat(6.5 * 1024 * 1024) } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true, compact: true });
+  });
+
+  it('does not count the api-request-blob request logs, which hold a second copy of every image', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(4 * 1024 * 1024) } };
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: [image] } }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'api-request-blob', hash: 'h', message: { role: 'user', content: [image] } }) + '\n');
+    expect(statSync(file).size).toBeGreaterThan(8 * 1024 * 1024);
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
   });
 
   it('only a top-level compact_boundary record ends the scan, not one nested in tool output', () => {
@@ -190,13 +247,13 @@ describe('agent decision turns over one CLI session', () => {
     const gateway = { gateway: { orchestration: true, headless: true }, agents: [agent] } as GatewayConfig;
     const sessions = new SessionStore(root), history = HistoryDB.forAgent(root, 'a'), sid = randomUUID();
     await sessions.ensureApiSession('a', 'chat', sid);
-    const observed: Array<RuntimeProfile['cliSession']> = [], excluded: string[][] = [];
+    const observed: Array<RuntimeProfile['cliSession']> = [], excluded: string[][] = [], sent: string[] = [];
     const runtime = await AgentOrchestrationRuntime.open(agent, gateway, dir, sessions, history, {
       createAgentSession: async (_id, profile) => {
         observed.push(profile.cliSession); excluded.push(profile.excludedHistoryOperationIds ?? []);
         return Object.assign(new EventEmitter(), {
           start: async () => {}, stop: async () => {},
-          sendMessage: function (this: EventEmitter) { this.emit('output', JSON.stringify({ type: 'result', result: 'Done.' })); },
+          sendMessage: function (this: EventEmitter, text: string) { sent.push(text); this.emit('output', JSON.stringify({ type: 'result', result: 'Done.' })); },
         }) as unknown as SessionProcess;
       }, releaseAgentSession: async () => {},
     });
@@ -210,6 +267,8 @@ describe('agent decision turns over one CLI session', () => {
       // /compact would send the same oversized body, so it is refused with the real reason.
       await expect(runtime.compactSession(sid)).rejects.toMatchObject({ code: 'CLI_TRANSCRIPT_TOO_LARGE' });
       await send();
+      // Compaction could not fit the request either, so the ladder goes straight to its last step.
+      expect(sent).not.toContain('/compact');
       // Never --resume: a fresh id means SessionProcess seeds the recent history instead.
       expect(observed[1]).toMatchObject({ resume: false });
       expect(observed[1]!.id).not.toBe(observed[0]!.id);
@@ -219,6 +278,106 @@ describe('agent decision turns over one CLI session', () => {
       expect(notices.map(row => String(row.generated_text))).toEqual([expect.stringContaining('too large')]);
       // The notice is for the user; the reseeded context must not read it as the agent's own reply.
       expect(excluded[1]).toContain(`response:${notices[0].id}`);
+    } finally {
+      warn.mockRestore();
+      for (const id of observed) { if (id) { try { unlinkSync(transcriptPath(workspace, id.id)); } catch { /* not written */ } } }
+      await runtime.close(); (history as never as {db:{close():void}}).db.close(); HistoryDB.evict(root, 'a');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The PR #698 reset alone recurred every ~12 images: compaction is what keeps bytes bounded.
+  it('keeps a long image-heavy session under the request limit by compacting natively, never resetting', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cli-turn-images-')), dir = join(root, 'a'), workspace = join(dir, 'workspace');
+    mkdirSync(workspace, { recursive: true }); writeFileSync(join(workspace, 'CLAUDE.md'), 'Identity');
+    const agent = { id: 'a', description: 'fixture', env: '', workspace, claude: { model: 'fixture', extraFlags: [] } } as AgentConfig;
+    const gateway = { gateway: { orchestration: true, headless: true }, agents: [agent] } as GatewayConfig;
+    const sessions = new SessionStore(root), history = HistoryDB.forAgent(root, 'a'), sid = randomUUID();
+    await sessions.ensureApiSession('a', 'chat', sid);
+    // One turn image as Claude Code stores it: ~640 KB of base64 in the user line, plus the
+    // api-request-blob request log that keeps a second copy.
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(640 * 1024) } };
+    const ids = new Set<string>(), resumedBytes: number[] = [];
+    // What --resume re-sends: message bytes this fake CLI wrote since its last boundary.
+    let compactions = 0, resent = 0;
+    const bytes = (message: unknown) => Buffer.byteLength(JSON.stringify(message));
+    const runtime = await AgentOrchestrationRuntime.open(agent, gateway, dir, sessions, history, {
+      createAgentSession: async (_id, profile) => {
+        const cli = profile.cliSession!, file = transcriptPath(workspace, cli.id);
+        ids.add(cli.id);
+        if (cli.resume) resumedBytes.push(resent);
+        return Object.assign(new EventEmitter(), {
+          start: async () => {}, stop: async () => {},
+          sendMessage: function (this: EventEmitter, text: string) {
+            mkdirSync(join(file, '..'), { recursive: true });
+            if (text === '/compact') {
+              compactions++;
+              resent = bytes({ role: 'user', content: 'Summary: the user sent numbered images.' });
+              appendFileSync(file, JSON.stringify({ type: 'system', subtype: 'compact_boundary' }) + '\n'
+                + JSON.stringify({ type: 'user', message: { role: 'user', content: 'Summary: the user sent numbered images.' } }) + '\n');
+              this.emit('output', JSON.stringify({ type: 'system', subtype: 'compact_boundary' }));
+            } else {
+              resent += bytes({ role: 'user', content: [{ type: 'text', text: 'look' }, image] }) + bytes({ role: 'assistant', content: [{ type: 'text', text: 'Seen.' }] });
+              appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'look' }, image] } }) + '\n'
+                + JSON.stringify({ type: 'api-request-blob', hash: randomUUID(), message: { role: 'user', content: [image] } }) + '\n'
+                + JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Seen.' }] } }) + '\n');
+            }
+            this.emit('output', JSON.stringify({ type: 'result', result: 'Done.' }));
+          },
+        }) as unknown as SessionProcess;
+      }, releaseAgentSession: async () => {},
+    });
+    const scope = { agentId: 'a', agentSessionId: sid, source: 'api' as const, accountId: 'owner', chatId: 'chat', threadKey: '', principalId: 'owner' };
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (let turn = 0; turn < 55; turn++) await runtime.send({ scope, text: `image ${turn}` }, { execute: true, writeMemory: false }, { timeoutMs: 2000 });
+      // 55 images (~35 MiB of base64) through one CLI session: never reset, no notice.
+      expect(ids.size).toBe(1);
+      expect(runtime.store.all("SELECT type FROM conversation_events WHERE type='session.transcript_unavailable'")).toHaveLength(0);
+      expect(runtime.store.all("SELECT r.id FROM assistant_responses r JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.kind='notice'")).toHaveLength(0);
+      // The byte trigger compacted every few images, and every resumed request stayed bounded.
+      expect(compactions).toBeGreaterThanOrEqual(5);
+      // 10 MiB provider limit less the 2 MiB kept for the system prompt, tools and the turn.
+      expect(Math.max(...resumedBytes)).toBeLessThanOrEqual(8 * 1024 * 1024);
+      expect(runtime.store.all("SELECT type FROM conversation_events WHERE type='session.context_compacted'")).toHaveLength(compactions);
+    } finally {
+      warn.mockRestore();
+      for (const id of ids) { try { unlinkSync(transcriptPath(workspace, id)); } catch { /* not written */ } }
+      await runtime.close(); (history as never as {db:{close():void}}).db.close(); HistoryDB.evict(root, 'a');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('still resumes when a byte-triggered compaction fails but the turn fits, and does not tell the user', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cli-turn-compact-fail-')), dir = join(root, 'a'), workspace = join(dir, 'workspace');
+    mkdirSync(workspace, { recursive: true }); writeFileSync(join(workspace, 'CLAUDE.md'), 'Identity');
+    const agent = { id: 'a', description: 'fixture', env: '', workspace, claude: { model: 'fixture', extraFlags: [] } } as AgentConfig;
+    const gateway = { gateway: { orchestration: true, headless: true }, agents: [agent] } as GatewayConfig;
+    const sessions = new SessionStore(root), history = HistoryDB.forAgent(root, 'a'), sid = randomUUID();
+    await sessions.ensureApiSession('a', 'chat', sid);
+    const observed: Array<RuntimeProfile['cliSession']> = [], sent: string[] = [];
+    const runtime = await AgentOrchestrationRuntime.open(agent, gateway, dir, sessions, history, {
+      createAgentSession: async (_id, profile) => {
+        observed.push(profile.cliSession);
+        return Object.assign(new EventEmitter(), {
+          start: async () => {}, stop: async () => {},
+          // Never confirms a compact_boundary: Claude Code could not compact.
+          sendMessage: function (this: EventEmitter, text: string) { sent.push(text); this.emit('output', JSON.stringify({ type: 'result', result: 'Done.' })); },
+        }) as unknown as SessionProcess;
+      }, releaseAgentSession: async () => {},
+    });
+    const scope = { agentId: 'a', agentSessionId: sid, source: 'api' as const, accountId: 'owner', chatId: 'chat', threadKey: '', principalId: 'owner' };
+    const send = () => runtime.send({ scope, text: 'do the work' }, { execute: true, writeMemory: false }, { timeoutMs: 2000 });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await send();
+      const file = writeTranscript(workspace, observed[0]!.id);
+      appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(7 * 1024 * 1024) } }) + '\n');
+      await send();
+      expect(sent).toContain('/compact');
+      expect(observed[observed.length - 1]).toEqual({ id: observed[0]!.id, resume: true });
+      expect(runtime.store.all("SELECT type FROM conversation_events WHERE type='session.transcript_unavailable'")).toHaveLength(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('COMPACT_NOT_CONFIRMED'));
     } finally {
       warn.mockRestore();
       for (const id of observed) { if (id) { try { unlinkSync(transcriptPath(workspace, id.id)); } catch { /* not written */ } } }

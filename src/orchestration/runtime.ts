@@ -656,41 +656,51 @@ export class AgentOrchestrationRuntime {
     const active: {turn?: ProcessTurn; evidenceAbort?:AbortController; stopping: boolean; maintenance: 'compact'} = {stopping:false,maintenance:'compact'};
     this.active.set(sessionId,active);
     const operation = (async () => {
-      let process: SessionProcess | undefined;
-      let revoke: (() => void) | undefined;
       try {
         const cli = this.agent.type === 'app-agent'
           ? await this.cliSessions.resolveContainer(sessionId,await this.executionAgent(String(conversation.source),String(conversation.chat_id),sessionId),true)
           : this.cliSessions.resolve(sessionId,this.agent.workspace,true);
         if (!cli.resume || cli.id !== stored.cli_session_id) throw new OrchestrationError('NO_CLI_SESSION', 'The previous Claude Code transcript is unavailable. Chat history was not changed.');
-        if (active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
-        const ticket = this.bridge.issue({role:'agent',compactOnly:true,context:{conversationId:String(conversation.id),principalId:String(conversation.owner_principal_id),inputId:randomUUID(),decisionId:randomUUID(),epoch:Number(conversation.epoch),execute:false,writeMemory:false}},join(this.root,'compactions',randomUUID()),this.agent.workspace,'');
-        revoke=ticket.revoke;
-        ticket.profile.cliSession={id:cli.id,resume:true};
-        ticket.profile.connectorsAllowed=false;
-        ticket.profile.overlay='Perform only the requested native context compaction. Do not execute tasks or tools.';
-        process=await this.host.createAgentSession(sessionId,ticket.profile,model,{agentId:this.agent.id,agentSessionId:sessionId,source:conversation.source as ConversationScope['source'],accountId:String(conversation.account_id),chatId:String(conversation.chat_id),threadKey:String(conversation.thread_key),principalId:String(conversation.owner_principal_id)});
-        if(active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
-        this.contextDelivery.invalidateConversation(String(conversation.id));
-        const startedAt=Date.now(),compact=startNativeCompact(process);
-        active.turn=compact;
-        await compact.result;
-        let measured=compact.measurements();
-        if(this.agent.type!=='app-agent'&&measured?.afterTokens==null){
-          const storedMetrics=await readCompactMeasurements(transcriptPath(this.agent.workspace,cli.id),startedAt,Date.now());
-          if(storedMetrics)measured=storedMetrics;
-        }
-        this.store.transaction(()=>this.store.appendEvent(String(conversation.id),'session.context_compacted',{sessionId,cliSessionId:cli.id}));
-        return measured;
-      } finally {
-        revoke?.();
-        try {if(process)await this.host.releaseAgentSession(sessionId,process);}
-        finally {this.active.delete(sessionId);}
-      }
+        return await this.nativeCompact(sessionId, conversation, cli.id, model, active);
+      } finally {this.active.delete(sessionId);}
     })();
     this.pending.add(operation);
     void operation.finally(()=>this.pending.delete(operation)).catch(()=>{});
     return operation;
+  }
+  /** Run Claude Code's native /compact on `cliId`. Shared by /compact, nightly compaction and
+   * the byte trigger of a decision turn, which runs it under the turn's own `active` entry. */
+  private async nativeCompact(sessionId: string, conversation: Record<string, unknown>, cliId: string, model: string | undefined, active: {turn?: ProcessTurn; stopping: boolean; maintenance?: 'compact'}): Promise<CompactMeasurements | null> {
+    let process: SessionProcess | undefined;
+    let revoke: (() => void) | undefined;
+    const previous = active.maintenance;
+    active.maintenance = 'compact';
+    try {
+      if (active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
+      const ticket = this.bridge.issue({role:'agent',compactOnly:true,context:{conversationId:String(conversation.id),principalId:String(conversation.owner_principal_id),inputId:randomUUID(),decisionId:randomUUID(),epoch:Number(conversation.epoch),execute:false,writeMemory:false}},join(this.root,'compactions',randomUUID()),this.agent.workspace,'');
+      revoke=ticket.revoke;
+      ticket.profile.cliSession={id:cliId,resume:true};
+      ticket.profile.connectorsAllowed=false;
+      ticket.profile.overlay='Perform only the requested native context compaction. Do not execute tasks or tools.';
+      process=await this.host.createAgentSession(sessionId,ticket.profile,model,{agentId:this.agent.id,agentSessionId:sessionId,source:conversation.source as ConversationScope['source'],accountId:String(conversation.account_id),chatId:String(conversation.chat_id),threadKey:String(conversation.thread_key),principalId:String(conversation.owner_principal_id)});
+      if(active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
+      this.contextDelivery.invalidateConversation(String(conversation.id));
+      const startedAt=Date.now(),compact=startNativeCompact(process);
+      active.turn=compact;
+      await compact.result;
+      let measured=compact.measurements();
+      if(this.agent.type!=='app-agent'&&measured?.afterTokens==null){
+        const storedMetrics=await readCompactMeasurements(transcriptPath(this.agent.workspace,cliId),startedAt,Date.now());
+        if(storedMetrics)measured=storedMetrics;
+      }
+      this.store.transaction(()=>this.store.appendEvent(String(conversation.id),'session.context_compacted',{sessionId,cliSessionId:cliId}));
+      return measured;
+    } finally {
+      active.turn = undefined;
+      active.maintenance = previous;
+      revoke?.();
+      if(process)await this.host.releaseAgentSession(sessionId,process);
+    }
   }
   private compactionMaintenance(window:(model:string)=>Promise<number>):SessionCompaction {
     return this.sessionCompaction ??= new SessionCompaction(this.store,this.agent.id,{
@@ -1191,7 +1201,7 @@ export class AgentOrchestrationRuntime {
     const channelTts = this.telegramVoices.settings(channelVoiceKey(input.scope.source,input.scope.chatId,input.scope.threadKey));
     if (this.active.has(sessionId)) throw new OrchestrationError('CONFLICT');
     if (this.active.size >= this.config.conversation.maxActiveSessions) throw new OrchestrationError('CAPACITY_EXCEEDED');
-    const active: { decision?: DecisionReceipt; turn?: ProcessTurn; evidenceAbort?:AbortController; setupAbort?:AbortController; stopping: boolean; stopReason?: 'user' | 'barge-in'; modality?: string; notification?: boolean } = { stopping: false, modality: input.modality, notification: input.ingressKey?.startsWith('notification:') || input.ingressKey?.startsWith('question-review:') };
+    const active: { decision?: DecisionReceipt; turn?: ProcessTurn; evidenceAbort?:AbortController; setupAbort?:AbortController; stopping: boolean; stopReason?: 'user' | 'barge-in'; modality?: string; notification?: boolean; maintenance?: 'compact' } = { stopping: false, modality: input.modality, notification: input.ingressKey?.startsWith('notification:') || input.ingressKey?.startsWith('question-review:') };
     this.active.set(sessionId, active);
     let agentSession: SessionProcess | undefined, revoke: (() => void) | undefined;
     let transcriptCheckpoint: TranscriptCheckpoint | undefined;
@@ -1312,14 +1322,32 @@ export class AgentOrchestrationRuntime {
       const preparedRefs = preparedInputs.flatMap(row => JSON.parse(String(row.attachment_refs_json)) as string[]);
       if (preparedRefs.length) input = {...input, attachmentIds:[...new Set([...(input.attachmentIds ?? []), ...preparedRefs])]};
       // This turn's new images ride on top of the resumed transcript in the same request;
-      // images that context already holds are not re-sent.
-      const storedCli = this.store.get('SELECT cli_session_id FROM agent_cli_sessions WHERE session_id=?', sessionId);
-      const delivered = storedCli ? this.contextDelivery.deliveredImageRefs(receipt.conversationId, input.scope.principalId, String(admitted!.binding_id), String(storedCli.cli_session_id)) : new Set<string>();
-      const reserveBytes = await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds?.filter(ref => !delivered.has(ref)));
+      // images that context already holds are not re-sent (compaction forgets them all).
+      const resolveCli = async (compacted: boolean) => {
+        const storedCli = this.store.get('SELECT cli_session_id FROM agent_cli_sessions WHERE session_id=?', sessionId);
+        const delivered = storedCli ? this.contextDelivery.deliveredImageRefs(receipt.conversationId, input.scope.principalId, String(admitted!.binding_id), String(storedCli.cli_session_id)) : new Set<string>();
+        const reserveBytes = await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds?.filter(ref => !delivered.has(ref)));
+        return this.agent.type === 'app-agent'
+          ? this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId), false, reserveBytes, compacted)
+          : this.cliSessions.resolve(sessionId, this.agent.workspace, false, reserveBytes, compacted);
+      };
       let resetNoticeOperation: string | undefined;
-      const cliSession = this.agent.type === 'app-agent'
-        ? await this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId), false, reserveBytes)
-        : this.cliSessions.resolve(sessionId, this.agent.workspace, false, reserveBytes);
+      let cliSession = await resolveCli(false);
+      if (cliSession.compact) {
+        // The ladder's byte trigger (see MAX_RESUMABLE_TRANSCRIPT_BYTES): compact natively now,
+        // while the compact request still fits, then re-check. A failed compaction is not this
+        // turn's failure; the re-check resumes if the turn still fits and resets only if not.
+        const conversation = this.store.get('SELECT * FROM conversations WHERE id=?', receipt.conversationId)!;
+        try { await this.nativeCompact(sessionId, conversation, cliSession.id, options.model, active); }
+        catch (error) {
+          if (active.stopping || this.closing) throw error;
+          this.cliSessions.compactionFailed(cliSession.id);
+          const code = (error as { code?: unknown } | null)?.code;
+          console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn', event: 'Byte-triggered context compaction failed', agentId: this.agent.id,
+            sessionId, cliSessionId: cliSession.id, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }));
+        }
+        cliSession = await resolveCli(true);
+      }
       // Recorded right away: resolve() has already moved the mapping to the new id, so an
       // interruption before the spawn must not lose the reason or the user's notice.
       if (cliSession.fallback) {

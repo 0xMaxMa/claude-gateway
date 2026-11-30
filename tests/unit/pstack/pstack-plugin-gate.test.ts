@@ -130,15 +130,6 @@ describe('gateway utility claude -p processes', () => {
     pstackOff(args);
   });
 
-  test('session compaction summary', async () => {
-    const { SessionCompactor } = require('../../../src/session/compactor');
-    let args: string[] = [];
-    const compactor = new SessionCompactor({}, async (_: string, a: string[]) => { args = a; return { status: 0, stdout: 'summary', stderr: '' }; });
-    await compactor.callClaudeForSummary('transcript', 'claude-haiku-5-5');
-    expect(args).toContain('--print');
-    pstackOff(args);
-  });
-
   test('skill-learning reviewer', async () => {
     const { makeClaudeSpawn } = require('../../../src/agent/skill-learning/reviewer');
     let args: string[] = [];

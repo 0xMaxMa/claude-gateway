@@ -728,7 +728,7 @@ describe('AgentRunner — /models and /model on Discord and LINE (issue #409)', 
     // The catalog replaces the list, so a configured model upstream does not
     // list is absent from it. Falling straight to DEFAULT_CONTEXT_WINDOW there
     // reports /session context use against a fifth of the real window and
-    // hands SessionCompactor a window small enough to compact far too early.
+    // hands nightly session compaction a window small enough to compact far too early.
     const bigModel = { id: 'local-1m', label: 'Local 1M', alias: 'local1m', contextWindow: 1000000 };
     agentConfig.claude.model = bigModel.id;
     process.env.ANTHROPIC_BASE_URL = 'https://proxy.example.com';
