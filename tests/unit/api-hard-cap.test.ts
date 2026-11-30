@@ -114,6 +114,23 @@ async function drain(times = 12): Promise<void> {
   for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r));
 }
 
+/**
+ * Wait until the turn has spawned its subprocess. The spawn path does real
+ * filesystem I/O on the libuv threadpool, so how many event-loop turns it takes
+ * depends on machine load: a fixed tick budget passes locally and starves on a
+ * busy CI runner. Wait on real time instead, advancing the fake clock only for
+ * the first 200ms — far below the 1s soft timeout — so no timeout fires early.
+ */
+async function waitForSpawn(): Promise<void> {
+  const deadline = jest.getRealSystemTime() + 10_000;
+  let advanced = 0;
+  while (!lastProcess && jest.getRealSystemTime() < deadline) {
+    if (advanced < 200) { jest.advanceTimersByTime(10); advanced += 10; }
+    await drain(3);
+  }
+  expect(lastProcess).not.toBeNull();
+}
+
 function emitLine(obj: Record<string, unknown>): void {
   lastProcess!.stdout!.emit('data', Buffer.from(JSON.stringify(obj) + '\n'));
 }
@@ -153,10 +170,7 @@ describe('AgentRunner — the API hard cap ends the turn instead of abandoning i
     );
     // The spawn path does real fs work; give it room, advancing the clock only
     // in small steps so neither timeout fires early.
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     await started;
     expect(lastProcess).not.toBeNull();
 
@@ -268,10 +282,7 @@ describe('AgentRunner — the API hard cap ends the turn instead of abandoning i
       .sendApiMessage(syncSession, chatId, 'a question that crashes', { timeoutMs: 60_000 })
       .catch((e: Error) => e);
 
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     expect(lastProcess).not.toBeNull();
 
     // Under the 2s quiet timer, so the turn is still open when the crash lands.
@@ -301,10 +312,7 @@ describe('AgentRunner — the API hard cap ends the turn instead of abandoning i
       .sendApiMessage(id, chatId, 'a question that hangs', { timeoutMs: SOFT_TIMEOUT_MS })
       .then(() => new Error('expected the sync turn to reject'), (e: Error) => e);
 
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     expect(lastProcess).not.toBeNull();
     return { caught };
   }
@@ -347,10 +355,7 @@ describe('AgentRunner — the API hard cap ends the turn instead of abandoning i
       .sendApiMessage(syncSession, chatId, 'a question that answers', { timeoutMs: 60_000 })
       .then((r) => r.text);
 
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     emitLine({ type: 'text', text: 'a complete answer with no result line' });
     await drain();
 
@@ -427,10 +432,7 @@ describe('AgentRunner — the API hard cap ends the turn instead of abandoning i
       'web-chat-1', 'telegram', 'sess-crosschannel-1', 'a question that hangs', 'tester',
       softCallbacks, { timeoutMs: SOFT_TIMEOUT_MS, requestId: 'req-crosschannel' },
     );
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     await started;
 
     jest.advanceTimersByTime(SOFT_TIMEOUT_MS + 50);
@@ -491,10 +493,7 @@ describe('AgentRunner — a cross-channel turn answers late without the caller',
       rawChatId, channel, sessionId, 'a question that hangs', 'tester',
       callbacks, { timeoutMs: SOFT_TIMEOUT_MS, requestId },
     );
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     await started;
     expect(lastProcess).not.toBeNull();
   }
@@ -538,10 +537,7 @@ describe('AgentRunner — a cross-channel turn answers late without the caller',
       'api-chat-1', 'api-chat-1', 'an api question', apiCallbacks,
       { timeoutMs: 60_000, requestId: 'req-api-side' },
     );
-    for (let i = 0; i < 20 && !lastProcess; i++) {
-      jest.advanceTimersByTime(10);
-      await drain(3);
-    }
+    await waitForSpawn();
     await startedApi;
     emitLine({ type: 'text', text: 'from the api turn' });
     await drain();
