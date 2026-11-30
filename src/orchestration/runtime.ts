@@ -6,7 +6,7 @@ import {handDirectCommandToAgent,liveExecutionInput,liveControlReceipt} from './
 import {agentHandoffRequested,directCommandSpeech,handoffNotDone,readRequested} from '../automation/command-speech';
 import {computerOutcomeText,computerProgressText} from '../automation/computer-outcome';
 import {browserOutcomeText} from '../automation/browser-outcome';
-import {ComputerTaskAdapter} from './gateway-tasks/computer';
+import {ComputerTaskAdapter, MAX_SCREENSHOT_BASE64} from './gateway-tasks/computer';
 import {automationWait,computerLiveView} from './computer-live';
 import {ComputerConnectors} from '../jev/computer-connector';
 import { AutomaticBrowserBindings } from '../jev/automatic-browser-bindings';
@@ -114,6 +114,8 @@ import { workerShares } from './worker-shares';
 import { ProviderAdmissionStore, ProviderPermit, ProviderWaiting, providerFailure } from './provider-admission';
 import { resolveProviderScope, resolvedCodexProviderScope } from './provider-scope';
 import { DEFAULT_MODELS, selectableModels } from '../agent/model-registry';
+/** Computer tasks whose screenshot one decision turn may attach to its prompt. */
+const COMPUTER_PROMPT_SCREENSHOTS = 2;
 /** Estimated tokens per attached image (a ~1.15-megapixel image is about 1,600). */
 const IMAGE_TOKEN_ESTIMATE = 1600;
 /** How long a failed voice note can be retried from its kept recording. */
@@ -1323,10 +1325,16 @@ export class AgentOrchestrationRuntime {
       if (preparedRefs.length) input = {...input, attachmentIds:[...new Set([...(input.attachmentIds ?? []), ...preparedRefs])]};
       // This turn's new images ride on top of the resumed transcript in the same request;
       // images that context already holds are not re-sent (compaction forgets them all).
+      // Computer screenshots are attached only after the session is chosen (see the
+      // COMPUTER_PROMPT_SCREENSHOTS loop), so reserve every candidate at its size cap.
+      const screenshotReserve = MAX_SCREENSHOT_BASE64 * this.tasks.context(receipt.conversationId, input.scope.principalId, decision.decisionId)
+        .filter(task => task.gatewayTarget?.adapter === 'computer' && (task.pendingQuestion || this.store.get(
+          "SELECT 1 FROM notifications WHERE task_id=? AND decision_id=? AND status='assigned' LIMIT 1", task.taskId, decision.decisionId)))
+        .slice(0, COMPUTER_PROMPT_SCREENSHOTS).length;
       const resolveCli = async (compacted: boolean) => {
         const storedCli = this.store.get('SELECT cli_session_id FROM agent_cli_sessions WHERE session_id=?', sessionId);
         const delivered = storedCli ? this.contextDelivery.deliveredImageRefs(receipt.conversationId, input.scope.principalId, String(admitted!.binding_id), String(storedCli.cli_session_id)) : new Set<string>();
-        const reserveBytes = await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds?.filter(ref => !delivered.has(ref)));
+        const reserveBytes = screenshotReserve + await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds?.filter(ref => !delivered.has(ref)));
         return this.agent.type === 'app-agent'
           ? this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId), false, reserveBytes, compacted)
           : this.cliSessions.resolve(sessionId, this.agent.workspace, false, reserveBytes, compacted);
@@ -1653,7 +1661,7 @@ export class AgentOrchestrationRuntime {
       const endScreenshots:Array<{taskId:string;capturedAt:number;data:string}>=[];
       const controlEvidence:Array<{taskId:string;revision:number;requestId?:string;observedAt:number;imageRef:string;state:unknown}>=[];
       const computerImageContext:Array<{taskId:string;observedAt:number;imageRef?:string;screenshotError?:string;state:unknown}>=[];
-      for(const row of taskCandidates.filter(t=>t.gatewayTarget?.adapter==='computer'&&(reportingTasks.has(t.taskId)||t.pendingQuestion)).slice(0,2)){
+      for(const row of taskCandidates.filter(t=>t.gatewayTarget?.adapter==='computer'&&(reportingTasks.has(t.taskId)||t.pendingQuestion)).slice(0,COMPUTER_PROMPT_SCREENSHOTS)){
         const task=this.store.task(row.taskId);if(!task||task.ownerPrincipalId!==input.scope.principalId||task.conversationId!==receipt.conversationId)continue;
         // Read the same fresh, scoped screen that task_status would fetch, before
         // inference. This avoids an extra model/tool round trip per UI action.

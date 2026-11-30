@@ -17,6 +17,8 @@ import {agentGoalRun,automationSession,ROUND_PAUSES} from '../tasks/automation-s
 import {ComputerLiveRuns} from '../computer-live';
 /** How long an unanswered owner approval prompt may hold the session. */
 export const COMPUTER_ACCESS_WAIT_MS=5*60*1000;
+/** Largest base64 JPEG a computer screenshot may carry; anything bigger is rejected. */
+export const MAX_SCREENSHOT_BASE64=160000;
 const {runComputerUse,confirmationReply}=require('../../automation/computer-use') as {runComputerUse:(input:unknown,deps:ComputerUseDependencies,signal:AbortSignal)=>Promise<ComputerUseResult>;confirmationReply:(label:string,reply:string,deps:ComputerUseDependencies,signal:AbortSignal)=>Promise<'YES'|'NO'|'OTHER'>};
 interface Receipt {command?:string;revision:number;taskId:string;requestId:string;principal:string;conversation:string;ended:boolean;toolErrors?:Array<{tool:string;code:string;operationId?:string;nativePhase?:string;reason?:string;at:number;recovered?:boolean}>;trace?:ComputerProgress[];verification?:{id:string;at:number;revision:number;connectionHash:string};lastAction?:import('../../automation/computer-use').ComputerLastAction;snapshot?:{observedAt:number;state:any;screenshotError?:string;screenshot?:{type:'image';mimeType:'image/jpeg';data:string;generation:string;capturedAt:number}};operationId?:string;continuationReady?:boolean;outcome?:WorkerOutcome;
  /** The stored command is an agent goal: a yes to its high-impact step resumes it. */
@@ -402,7 +404,7 @@ export class ComputerTaskAdapter implements GatewayTaskAdapter {
  }
  private parseScreenshot(text:unknown,generation:string){
   if(typeof text!=='string'||text.length>180000)return;
-  const x=JSON.parse(text);if(x.error||x.generation!==generation||x.mimeType!=='image/jpeg'||typeof x.data!=='string'||x.data.length>160000||!/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(x.data)||!Number.isFinite(x.capturedAt))return;
+  const x=JSON.parse(text);if(x.error||x.generation!==generation||x.mimeType!=='image/jpeg'||typeof x.data!=='string'||x.data.length>MAX_SCREENSHOT_BASE64||!/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(x.data)||!Number.isFinite(x.capturedAt))return;
   return {type:'image' as const,mimeType:'image/jpeg' as const,data:x.data,generation,capturedAt:x.capturedAt};
  }
  async computerEvidence(t:TaskSnapshot,mode:'recorded'|'fresh'|'screenshot',signal=AbortSignal.timeout(15000)){

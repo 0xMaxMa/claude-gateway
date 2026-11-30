@@ -209,6 +209,35 @@ describe('AgentCliSessions', () => {
     expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true, compact: true });
   });
 
+  it('drops compaction bookkeeping once it is settled or its CLI id is replaced, so it cannot grow', () => {
+    const sessions = new AgentCliSessions(store);
+    const sizes = () => [(sessions as any).compactRequested.size, (sessions as any).compactFailed.size];
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'f'.repeat(6.5 * 1024 * 1024) } }) + '\n');
+    // A compaction that ran: its re-check settles the request.
+    expect(sessions.resolve('session-a', cwd)).toMatchObject({ compact: true });
+    sessions.resolve('session-a', cwd, false, 0, true);
+    expect(sizes()).toEqual([0, 0]);
+    // A compaction that failed: the request becomes the fence.
+    expect(sessions.resolve('session-a', cwd)).toMatchObject({ compact: true });
+    sessions.compactionFailed(first.id);
+    expect(sizes()).toEqual([0, 1]);
+    // The session moves to a new CLI id (here a reset): the old id's fence goes with it.
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(11 * 1024 * 1024) } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+    expect(sizes()).toEqual([0, 0]);
+    // forget() clears too.
+    const second = sessions.resolve('session-a', cwd);
+    const secondFile = writeTranscript(cwd, second.id);
+    written.push(secondFile);
+    appendFileSync(secondFile, JSON.stringify({ type: 'user', message: { role: 'user', content: 'f'.repeat(6.5 * 1024 * 1024) } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toMatchObject({ compact: true });
+    sessions.forget('session-a');
+    expect(sizes()).toEqual([0, 0]);
+  });
+
   it('does not count the api-request-blob request logs, which hold a second copy of every image', () => {
     const sessions = new AgentCliSessions(store);
     const first = sessions.resolve('session-a', cwd);

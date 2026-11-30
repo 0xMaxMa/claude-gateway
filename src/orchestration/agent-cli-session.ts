@@ -110,7 +110,8 @@ export interface CliSessionDecision {
  */
 export class AgentCliSessions {
   /** Per CLI id: the size the byte trigger last asked to compact at, and the size at which
-   * that compaction failed. In memory: a restart retries once, which is harmless. */
+   * that compaction failed. In memory: a restart retries once, which is harmless. Entries
+   * live only while their id is the session's mapped one (see `start`/`forget`). */
   private readonly compactRequested = new Map<string, number>();
   private readonly compactFailed = new Map<string, number>();
   constructor(private readonly store: OrchestrationStore) {
@@ -158,15 +159,26 @@ export class AgentCliSessions {
    * later turn would pay for the same failing compaction before its own request. */
   compactionFailed(cliSessionId: string): void {
     const bytes = this.compactRequested.get(cliSessionId);
+    this.compactRequested.delete(cliSessionId);
     if (bytes !== undefined) this.compactFailed.set(cliSessionId, bytes);
   }
 
   /** A turn observed the CLI refusing the stored id; the next turn must start fresh. */
   forget(sessionId: string): void {
+    this.dropCompactionState(sessionId);
     this.store.run('DELETE FROM agent_cli_sessions WHERE session_id=?', sessionId);
   }
 
+  /** The session's mapped CLI id is being replaced: its compaction bookkeeping goes with it. */
+  private dropCompactionState(sessionId: string): void {
+    const row = this.store.get('SELECT cli_session_id FROM agent_cli_sessions WHERE session_id=?', sessionId);
+    if (!row) return;
+    this.compactRequested.delete(String(row.cli_session_id));
+    this.compactFailed.delete(String(row.cli_session_id));
+  }
+
   private start(sessionId: string, cwd: string, fallback?: CliSessionFallback): CliSessionDecision {
+    this.dropCompactionState(sessionId);
     const id = randomUUID();
     this.store.run(`INSERT INTO agent_cli_sessions(session_id,cli_session_id,cwd,updated_at) VALUES(?,?,?,?)
       ON CONFLICT(session_id) DO UPDATE SET cli_session_id=excluded.cli_session_id,cwd=excluded.cwd,updated_at=excluded.updated_at`,
@@ -184,6 +196,8 @@ export class AgentCliSessions {
       return start('TRANSCRIPT_TOO_LARGE');
     }
     if (requireExisting) return { id, resume: true };
+    // The re-check after this turn's compaction: the request it recorded is settled.
+    if (compacted) this.compactRequested.delete(id);
     // A turn whose images alone fill the limit would not fit a fresh session either, so they
     // decide neither a compaction nor a reset.
     const reserve = reserveBytes < MAX_RESUMABLE_TRANSCRIPT_BYTES ? reserveBytes : 0;
@@ -238,6 +252,17 @@ export async function containerResumableBytes(container: string, cliSessionId: s
  * session loses nothing a summary would keep. */
 export function workerTranscriptTooLarge(cwd: string, cliSessionId: string): boolean {
   return hostResumableBytes(cwd, cliSessionId) > MAX_RESUMABLE_TRANSCRIPT_BYTES;
+}
+
+/** The container worker's probe. Unlike a decision turn no history is at stake (the brief
+ * carries the task), so a failed probe keeps the pre-probe behaviour and resumes; if Docker
+ * is really down the spawn reports that itself. */
+export async function workerContainerTranscriptTooLarge(container: string, cliSessionId: string): Promise<boolean> {
+  try { return await containerResumableBytes(container, cliSessionId) > MAX_RESUMABLE_TRANSCRIPT_BYTES; } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    console.warn('[orchestration] worker container transcript probe failed; resuming', { cliSessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' });
+    return false;
+  }
 }
 
 /** The CLI prints this and exits non-zero when `--resume` names a transcript it cannot read. */

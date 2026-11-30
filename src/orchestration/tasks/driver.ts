@@ -50,7 +50,7 @@ import { chatSessionTranscripts, pstackReflectNote } from '../../pstack/reflect'
 import { SUBAGENT_MAX_DEPTH } from '../subagent-tool-schemas';
 import type { Effort } from '../../agent/model-registry';
 import { restartResumeBrief } from '../restart-resume';
-import { containerResumableBytes, MAX_RESUMABLE_TRANSCRIPT_BYTES, workerTranscriptTooLarge } from '../agent-cli-session';
+import { workerContainerTranscriptTooLarge, workerTranscriptTooLarge } from '../agent-cli-session';
 
 // Codex accepts low|medium|high|xhigh; Claude's `max` (a pstack template, or inherited) runs at Codex's highest.
 const codexEffort = (effort: Effort): Exclude<Effort, 'max'> => effort === 'max' ? 'xhigh' : effort;
@@ -208,7 +208,7 @@ export class ClaudeWorkerDriver implements WorkerDriver {
     if (task.readonly) context += '\n\n' + SUBAGENT_READONLY;
     // A resumed worker re-sends its whole transcript; past the provider limit it would fail every attempt.
     const tooLarge = Boolean(attempt.resumeSession) && harness.harness === 'claude' && (this.agent.type === 'app-agent'
-      ? await containerResumableBytes(execAgent.container!, attempt.sessionId) > MAX_RESUMABLE_TRANSCRIPT_BYTES
+      ? await workerContainerTranscriptTooLarge(execAgent.container!, attempt.sessionId)
       : workerTranscriptTooLarge(workspace.path, attempt.sessionId));
     if (tooLarge) console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn', event: 'Worker CLI transcript too large to resume; starting a fresh session', agentId: this.agent.id, taskId: task.taskId, cliSessionId: attempt.sessionId }));
     this.tasks.pool.bind(attempt, payloadHash({ context, workspace: workspace.path, agent: this.agent, gateway: this.gateway, harness, authFingerprint, toolExposure: 'lazy-connectors-v1' }), tooLarge);
