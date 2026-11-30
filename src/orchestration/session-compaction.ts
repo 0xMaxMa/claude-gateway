@@ -135,10 +135,15 @@ export class SessionCompaction {
         catch(error) {
           item.status='failed';const code=(error as {code?:unknown}).code;
           item.errorCode=typeof code==='string'&&/^[A-Z_0-9]{1,80}$/.test(code)?code:'COMPACTION_FAILED';
-          // Known failure may retry on a later night, never in this sweep.
-          this.store.run('DELETE FROM session_compaction_marks WHERE session_id=? AND measurement_id=?',sessionId,measured.id);
-          if(code==='NO_CLI_SESSION'){item.status='skipped';item.reason='missing_transcript';delete item.errorCode;}
-          else status='partial_failure';
+          // Too large to send at all until the next user turn resets the session, which also
+          // writes a new measurement: keep the mark so later nights skip it, and free its slot.
+          if(code==='CLI_TRANSCRIPT_TOO_LARGE'){item.status='skipped';item.reason='transcript_too_large';delete item.errorCode;attempted--;}
+          else {
+            // Known failure may retry on a later night, never in this sweep.
+            this.store.run('DELETE FROM session_compaction_marks WHERE session_id=? AND measurement_id=?',sessionId,measured.id);
+            if(code==='NO_CLI_SESSION'){item.status='skipped';item.reason='missing_transcript';delete item.errorCode;}
+            else status='partial_failure';
+          }
         }
         item.endedAt=Date.now();save(item);
       }

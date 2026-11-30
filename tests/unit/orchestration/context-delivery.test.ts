@@ -166,3 +166,12 @@ test('compaction invalidates every conversation sharing the CLI session but not 
   expect(delivery.begin(secondScope).select('tasks',[item],key)).toEqual([item]);
   expect(delivery.begin(unrelatedScope).imageReference('image')).toBe('image');
 });
+
+test('reports which image refs a resumed CLI session already holds, only for that session', () => {
+  const first = delivery.begin(scope);
+  first.rememberImage('media/c/photo.png', 'digest-1'); first.select('tasks', [item], key);
+  expect(first.commit()).toBe(true);
+  expect(delivery.deliveredImageRefs(scope.conversationId, 'u', scope.bindingId, 'cli-1')).toEqual(new Set(['media/c/photo.png']));
+  // A different CLI session never saw those images, so they would be sent again.
+  expect(delivery.deliveredImageRefs(scope.conversationId, 'u', scope.bindingId, 'cli-2')).toEqual(new Set());
+});

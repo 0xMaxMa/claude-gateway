@@ -1,5 +1,5 @@
 jest.mock('../../../src/orchestration/container',()=>({validateContainer:jest.fn(async()=>{}),containerNode:jest.fn()}));
-import { AgentCliSessions, containerTranscriptCheckpoint } from '../../../src/orchestration/agent-cli-session';
+import { AgentCliSessions, containerTranscriptCheckpoint, workerContainerTranscriptTooLarge } from '../../../src/orchestration/agent-cli-session';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -14,7 +14,7 @@ test('container resume survives gateway restart and explicitly falls back after 
  try {
   const first=await new AgentCliSessions(store).resolveContainer('s',agent);
   expect(first.resume).toBe(false);
-  (containerNode as jest.Mock).mockResolvedValueOnce('present').mockResolvedValueOnce('missing');
+  (containerNode as jest.Mock).mockResolvedValueOnce('42').mockResolvedValueOnce('-1');
   expect(await new AgentCliSessions(store).resolveContainer('s',agent)).toEqual({id:first.id,resume:true});
   const next=await new AgentCliSessions(store).resolveContainer('s',agent);
   expect(next).toMatchObject({resume:false,fallback:'TRANSCRIPT_UNAVAILABLE'});
@@ -46,4 +46,31 @@ test('the container checkpoint script actually executes and preserves real outpu
   expect(await keep!()).toBe(false);
   expect(readFileSync(file,'utf8')).toContain('answer');
  }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('the container probe actually executes and refuses to resume an oversized transcript',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'container-too-large-')),store=new OrchestrationStore(':memory:','a');
+ (containerNode as jest.Mock).mockImplementation(async(_container,script,args)=>execFileSync(process.execPath,['-e',script,...args],{env:{...process.env,CLAUDE_CONFIG_DIR:root},encoding:'utf8'}));
+ try {
+  const sessions=new AgentCliSessions(store),first=await sessions.resolveContainer('s',agent);
+  const dir=join(root,'projects','-workspace');mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,first.id+'.jsonl'),'{"type":"user","message":{"content":"small"}}\n');
+  expect(await sessions.resolveContainer('s',agent)).toEqual({id:first.id,resume:true});
+  // Past the byte trigger but under the limit: compact first, in the container like the host.
+  appendFileSync(join(dir,first.id+'.jsonl'),JSON.stringify({type:'user',message:{content:'c'.repeat(7*1024*1024)}})+'\n');
+  expect(await sessions.resolveContainer('s',agent)).toEqual({id:first.id,resume:true,compact:true});
+  appendFileSync(join(dir,first.id+'.jsonl'),JSON.stringify({type:'user',message:{content:'x'.repeat(11*1024*1024)}})+'\n');
+  const next=await sessions.resolveContainer('s',agent);
+  expect(next).toMatchObject({resume:false,fallback:'TRANSCRIPT_TOO_LARGE'});
+  expect(next.id).not.toBe(first.id);
+ }finally{store.close();rmSync(root,{recursive:true,force:true});}
+});
+test('a worker whose container probe fails resumes as before instead of failing the task',async()=>{
+ (containerNode as jest.Mock).mockRejectedValueOnce(new Error('Docker unavailable'));
+ const warn=jest.spyOn(console,'warn').mockImplementation(()=>{});
+ try {
+  await expect(workerContainerTranscriptTooLarge('app-test','id')).resolves.toBe(false);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('probe failed'),expect.objectContaining({cliSessionId:'id'}));
+  (containerNode as jest.Mock).mockResolvedValueOnce(String(9*1024*1024));
+  await expect(workerContainerTranscriptTooLarge('app-test','id')).resolves.toBe(true);
+ } finally {warn.mockRestore();}
 });

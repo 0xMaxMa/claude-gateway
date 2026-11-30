@@ -82,6 +82,15 @@ test('missing native transcript is skipped without rewriting chat history',async
   expect(run.items[0]).toMatchObject({status:'skipped',reason:'missing_transcript'});
   expect(store.all('SELECT * FROM conversation_inputs')).toEqual(before);
 });
+test('a transcript too large to send is skipped, not reported as a failed run',async()=>{
+  seed();
+  const {manager}=maintenance({compact:async()=>{throw Object.assign(new Error('too large'),{code:'CLI_TRANSCRIPT_TOO_LARGE'});}});
+  const run=await manager.run(cfg);expect(run.status).toBe('completed');
+  expect(run.items[0]).toMatchObject({status:'skipped',reason:'transcript_too_large'});
+  expect(run.items[0].errorCode).toBeUndefined();
+  // The refusal holds until the next user turn writes a new measurement: keep the mark.
+  expect(store.all('SELECT * FROM session_compaction_marks')).toHaveLength(1);
+});
 test('a crashed in-flight run is reported interrupted and cannot repeat its stale measurement',async()=>{
   seed();maintenance();
   store.run("INSERT INTO session_compaction_runs VALUES('crashed',1,NULL,'running',?)",JSON.stringify(cfg));

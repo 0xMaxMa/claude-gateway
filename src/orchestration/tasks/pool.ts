@@ -50,13 +50,14 @@ export class WorkerPool {
       active_task_id=excluded.active_task_id,resumable=?,fingerprint=?`, workerId, task.conversationId, stream, binding, sessionId, task.taskId, Date.now(), reuse ? 1 : 0, reuse ? slot!.fingerprint : null);
     return { workerId, sessionId, resumeSession: reuse };
   }
-  /** A resumed CLI must never retain a prior configuration/identity or cwd. */
-  bind(attempt: TaskAttempt, fingerprint: string): void {
+  /** A resumed CLI must never retain a prior configuration/identity or cwd. `fresh`
+   * forces a new session too, e.g. when the transcript is too large to resume. */
+  bind(attempt: TaskAttempt, fingerprint: string, fresh = false): void {
     if (!attempt.workerId) return;
     this.store.transaction(() => {
       const slot = this.store.get('SELECT * FROM worker_pool WHERE id=? AND active_task_id=?', attempt.workerId!, attempt.taskId);
       if (!slot) throw new Error('WORKER_LEASE_LOST');
-      if (attempt.resumeSession && slot.fingerprint !== fingerprint) {
+      if (attempt.resumeSession && (fresh || slot.fingerprint !== fingerprint)) {
         attempt.sessionId = randomUUID(); attempt.resumeSession = false;
         this.store.saveAttempt(attempt);
       }

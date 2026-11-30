@@ -13,9 +13,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-// ── Mock child_process (restartProcess on /clear spawns a child; SessionCompactor's
-//    async `claude --print` spawn (#376) also goes through this same `spawn` mock —
-//    distinguished by the `--print` flag, since compactor calls no longer use spawnSync) ──
+// ── Mock child_process (restartProcess on /clear spawns a child; a `--print` spawn
+//    resolves through the queued mockCompactorCli result instead) ──
 
 interface MockChildProcess extends EventEmitter {
   stdin: { writable: boolean; write: jest.Mock; end: jest.Mock; on: jest.Mock } | null;
@@ -41,7 +40,7 @@ function makeMockProcess(): MockChildProcess {
   return proc;
 }
 
-/** Queued result for the compactor's `claude --print` spawn — set via mockCompactorCli.mockReturnValueOnce(...). */
+/** Queued result for a `claude --print` spawn — set via mockCompactorCli.mockReturnValueOnce(...). */
 const mockCompactorCli = jest.fn(() => ({ status: 0, stdout: '', stderr: '', error: undefined as Error | undefined }));
 
 jest.mock('child_process', () => ({
@@ -49,8 +48,8 @@ jest.mock('child_process', () => ({
   spawn: jest.fn((_bin: string, args: string[]) => {
     const proc = makeMockProcess();
     if (args.includes('--print')) {
-      // SessionCompactor's defaultSpawnClaude: resolve async (next tick, like a real
-      // child exiting) via the queued result instead of the old sync spawnSync return.
+      // A one-shot `--print` spawn: resolve async (next tick, like a real child
+      // exiting) via the queued result.
       const r = mockCompactorCli();
       process.nextTick(() => {
         if (r.error) {

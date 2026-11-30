@@ -41,8 +41,7 @@ function makeMockProcess(): MockChildProcess {
 
 jest.mock('child_process', () => ({
   spawn: jest.fn(() => makeMockProcess()),
-  // spawnSync is only reached by SessionCompactor on ≥5-message sessions, which
-  // these tests never set up — but stub it so an accidental call can't shell out.
+  // Nothing here should reach spawnSync; stub it so an accidental call can't shell out.
   spawnSync: jest.fn(() => ({ status: 0, stdout: '', stderr: '', error: undefined })),
 }));
 

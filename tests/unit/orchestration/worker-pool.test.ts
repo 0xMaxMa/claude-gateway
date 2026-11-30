@@ -2,6 +2,11 @@ import { OrchestrationStore } from '../../../src/orchestration/store';
 import { DecisionService } from '../../../src/orchestration/decisions';
 import { TaskService } from '../../../src/orchestration/tasks/service';
 import { CommandContext, TaskAttempt } from '../../../src/orchestration/types';
+import { workerTranscriptTooLarge } from '../../../src/orchestration/agent-cli-session';
+import { transcriptPath } from '../../../src/config/claude-settings';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 let store: OrchestrationStore, tasks: TaskService, context: CommandContext, count: number;
 beforeEach(() => {
@@ -75,4 +80,19 @@ test('at capacity unrelated work evicts the oldest idle session, retaining recen
  const third=tasks.claim(spawn().taskId)!;expect(third.workerId).toBe(a.workerId);done(third);
  const continuation=tasks.claim(spawn(second.taskId).taskId)!;
  expect(continuation).toMatchObject({workerId:b.workerId,sessionId:b.sessionId,resumeSession:true});
+});
+test('a continuation whose worker transcript is too large to resume starts a fresh CLI session',()=>{
+ const cwd=mkdtempSync(join(tmpdir(),'worker-too-large-'));
+ const first=spawn(),a=tasks.claim(first.taskId)!;tasks.pool.bind(a,'same-config');done(a);
+ const file=transcriptPath(cwd,a.sessionId);
+ try {
+  mkdirSync(join(file,'..'),{recursive:true});
+  writeFileSync(file,JSON.stringify({type:'user',message:{content:'small'}})+'\n');
+  expect(workerTranscriptTooLarge(cwd,a.sessionId)).toBe(false);
+  appendFileSync(file,JSON.stringify({type:'user',message:{content:'x'.repeat(11*1024*1024)}})+'\n');
+  const b=tasks.claim(spawn(first.taskId).taskId)!;expect(b).toMatchObject({sessionId:a.sessionId,resumeSession:true});
+  tasks.pool.bind(b,'same-config',workerTranscriptTooLarge(cwd,b.sessionId));
+  expect(b.resumeSession).toBe(false);expect(b.sessionId).not.toBe(a.sessionId);
+  expect(store.get('SELECT session_id FROM worker_pool WHERE id=?',b.workerId!)?.session_id).toBe(b.sessionId);
+ } finally { rmSync(file,{force:true});rmSync(join(file,'..'),{recursive:true,force:true});rmSync(cwd,{recursive:true,force:true}); }
 });

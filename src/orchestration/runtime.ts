@@ -6,7 +6,7 @@ import {handDirectCommandToAgent,liveExecutionInput,liveControlReceipt} from './
 import {agentHandoffRequested,directCommandSpeech,handoffNotDone,readRequested} from '../automation/command-speech';
 import {computerOutcomeText,computerProgressText} from '../automation/computer-outcome';
 import {browserOutcomeText} from '../automation/browser-outcome';
-import {ComputerTaskAdapter} from './gateway-tasks/computer';
+import {ComputerTaskAdapter, MAX_SCREENSHOT_BASE64} from './gateway-tasks/computer';
 import {automationWait,computerLiveView} from './computer-live';
 import {ComputerConnectors} from '../jev/computer-connector';
 import { AutomaticBrowserBindings } from '../jev/automatic-browser-bindings';
@@ -45,7 +45,7 @@ import { answersLiveVoice, withLiveVoiceTranscript } from './live-voice-transcri
 import { taskReport } from './task-report';
 import { TelegramToolStatus } from './telegram-tool-status';
 import { ChannelActivity } from './channel-activity';
-import { loadInputImages } from './input-images';
+import { inputImageBytes, loadInputImages } from './input-images';
 import { LineLoading } from './line-loading';
 import {applyGatewayOrchestration} from './gateway-config';
 import { ChannelControls } from './channel-controls';
@@ -56,7 +56,7 @@ import { resolveDreamingConfig } from '../agent/dreaming/config';
 import { validateContainer } from './container';
 import { sandboxedAgent, usesConversationSandbox } from '../apps/conversation-sandbox';
 import { ConversationIntake, INTAKE_OVERLAY, IntakeChoice } from './conversation-intake';
-import { AgentCliSessions, resumeRejected, containerTranscriptCheckpoint } from './agent-cli-session';
+import { AgentCliSessions, resumeRejected, containerTranscriptCheckpoint, TRANSCRIPT_TOO_LARGE_NOTICE } from './agent-cli-session';
 import { transcriptPath } from '../config/claude-settings';
 import { checkpointTranscript, rollbackUnansweredTranscript, TranscriptCheckpoint } from './transcript-checkpoint';
 import { interruptedFragmentContext, unansweredInputContext } from './unanswered-inputs';
@@ -114,6 +114,8 @@ import { workerShares } from './worker-shares';
 import { ProviderAdmissionStore, ProviderPermit, ProviderWaiting, providerFailure } from './provider-admission';
 import { resolveProviderScope, resolvedCodexProviderScope } from './provider-scope';
 import { DEFAULT_MODELS, selectableModels } from '../agent/model-registry';
+/** Computer tasks whose screenshot one decision turn may attach to its prompt. */
+const COMPUTER_PROMPT_SCREENSHOTS = 2;
 /** Estimated tokens per attached image (a ~1.15-megapixel image is about 1,600). */
 const IMAGE_TOKEN_ESTIMATE = 1600;
 /** How long a failed voice note can be retried from its kept recording. */
@@ -587,10 +589,11 @@ export class AgentOrchestrationRuntime {
     const match = this.store.get("SELECT id FROM conversations WHERE agent_session_id=? AND source=? AND chat_id=? AND thread_key=? AND status='active'", sessionId, source, chatId, threadKey);
     if (match) await this.publishNotice(sessionId, String(match.id), text, true);
   }
-  private async publishNotice(sessionId: string, conversationId: string, text: string, deliver: boolean): Promise<void> {
+  private async publishNotice(sessionId: string, conversationId: string, text: string, deliver: boolean): Promise<string> {
     const responseId = this.decisions.notice(conversationId, text, deliver);
     await this.history.write(`response:${responseId}`);
     this.publishText(sessionId, responseId, text, true);
+    return responseId;
   }
   ownsSession(sessionId: string): boolean { return Boolean(this.store.get('SELECT id FROM conversations WHERE agent_session_id=?', sessionId)); }
   ownsChannelIngress(source: string): boolean {
@@ -655,41 +658,51 @@ export class AgentOrchestrationRuntime {
     const active: {turn?: ProcessTurn; evidenceAbort?:AbortController; stopping: boolean; maintenance: 'compact'} = {stopping:false,maintenance:'compact'};
     this.active.set(sessionId,active);
     const operation = (async () => {
-      let process: SessionProcess | undefined;
-      let revoke: (() => void) | undefined;
       try {
         const cli = this.agent.type === 'app-agent'
           ? await this.cliSessions.resolveContainer(sessionId,await this.executionAgent(String(conversation.source),String(conversation.chat_id),sessionId),true)
           : this.cliSessions.resolve(sessionId,this.agent.workspace,true);
         if (!cli.resume || cli.id !== stored.cli_session_id) throw new OrchestrationError('NO_CLI_SESSION', 'The previous Claude Code transcript is unavailable. Chat history was not changed.');
-        if (active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
-        const ticket = this.bridge.issue({role:'agent',compactOnly:true,context:{conversationId:String(conversation.id),principalId:String(conversation.owner_principal_id),inputId:randomUUID(),decisionId:randomUUID(),epoch:Number(conversation.epoch),execute:false,writeMemory:false}},join(this.root,'compactions',randomUUID()),this.agent.workspace,'');
-        revoke=ticket.revoke;
-        ticket.profile.cliSession={id:cli.id,resume:true};
-        ticket.profile.connectorsAllowed=false;
-        ticket.profile.overlay='Perform only the requested native context compaction. Do not execute tasks or tools.';
-        process=await this.host.createAgentSession(sessionId,ticket.profile,model,{agentId:this.agent.id,agentSessionId:sessionId,source:conversation.source as ConversationScope['source'],accountId:String(conversation.account_id),chatId:String(conversation.chat_id),threadKey:String(conversation.thread_key),principalId:String(conversation.owner_principal_id)});
-        if(active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
-        this.contextDelivery.invalidateConversation(String(conversation.id));
-        const startedAt=Date.now(),compact=startNativeCompact(process);
-        active.turn=compact;
-        await compact.result;
-        let measured=compact.measurements();
-        if(this.agent.type!=='app-agent'&&measured?.afterTokens==null){
-          const storedMetrics=await readCompactMeasurements(transcriptPath(this.agent.workspace,cli.id),startedAt,Date.now());
-          if(storedMetrics)measured=storedMetrics;
-        }
-        this.store.transaction(()=>this.store.appendEvent(String(conversation.id),'session.context_compacted',{sessionId,cliSessionId:cli.id}));
-        return measured;
-      } finally {
-        revoke?.();
-        try {if(process)await this.host.releaseAgentSession(sessionId,process);}
-        finally {this.active.delete(sessionId);}
-      }
+        return await this.nativeCompact(sessionId, conversation, cli.id, model, active);
+      } finally {this.active.delete(sessionId);}
     })();
     this.pending.add(operation);
     void operation.finally(()=>this.pending.delete(operation)).catch(()=>{});
     return operation;
+  }
+  /** Run Claude Code's native /compact on `cliId`. Shared by /compact, nightly compaction and
+   * the byte trigger of a decision turn, which runs it under the turn's own `active` entry. */
+  private async nativeCompact(sessionId: string, conversation: Record<string, unknown>, cliId: string, model: string | undefined, active: {turn?: ProcessTurn; stopping: boolean; maintenance?: 'compact'}): Promise<CompactMeasurements | null> {
+    let process: SessionProcess | undefined;
+    let revoke: (() => void) | undefined;
+    const previous = active.maintenance;
+    active.maintenance = 'compact';
+    try {
+      if (active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
+      const ticket = this.bridge.issue({role:'agent',compactOnly:true,context:{conversationId:String(conversation.id),principalId:String(conversation.owner_principal_id),inputId:randomUUID(),decisionId:randomUUID(),epoch:Number(conversation.epoch),execute:false,writeMemory:false}},join(this.root,'compactions',randomUUID()),this.agent.workspace,'');
+      revoke=ticket.revoke;
+      ticket.profile.cliSession={id:cliId,resume:true};
+      ticket.profile.connectorsAllowed=false;
+      ticket.profile.overlay='Perform only the requested native context compaction. Do not execute tasks or tools.';
+      process=await this.host.createAgentSession(sessionId,ticket.profile,model,{agentId:this.agent.id,agentSessionId:sessionId,source:conversation.source as ConversationScope['source'],accountId:String(conversation.account_id),chatId:String(conversation.chat_id),threadKey:String(conversation.thread_key),principalId:String(conversation.owner_principal_id)});
+      if(active.stopping || this.closing) throw new OrchestrationError('INTERRUPTED');
+      this.contextDelivery.invalidateConversation(String(conversation.id));
+      const startedAt=Date.now(),compact=startNativeCompact(process);
+      active.turn=compact;
+      await compact.result;
+      let measured=compact.measurements();
+      if(this.agent.type!=='app-agent'&&measured?.afterTokens==null){
+        const storedMetrics=await readCompactMeasurements(transcriptPath(this.agent.workspace,cliId),startedAt,Date.now());
+        if(storedMetrics)measured=storedMetrics;
+      }
+      this.store.transaction(()=>this.store.appendEvent(String(conversation.id),'session.context_compacted',{sessionId,cliSessionId:cliId}));
+      return measured;
+    } finally {
+      active.turn = undefined;
+      active.maintenance = previous;
+      revoke?.();
+      if(process)await this.host.releaseAgentSession(sessionId,process);
+    }
   }
   private compactionMaintenance(window:(model:string)=>Promise<number>):SessionCompaction {
     return this.sessionCompaction ??= new SessionCompaction(this.store,this.agent.id,{
@@ -1190,7 +1203,7 @@ export class AgentOrchestrationRuntime {
     const channelTts = this.telegramVoices.settings(channelVoiceKey(input.scope.source,input.scope.chatId,input.scope.threadKey));
     if (this.active.has(sessionId)) throw new OrchestrationError('CONFLICT');
     if (this.active.size >= this.config.conversation.maxActiveSessions) throw new OrchestrationError('CAPACITY_EXCEEDED');
-    const active: { decision?: DecisionReceipt; turn?: ProcessTurn; evidenceAbort?:AbortController; setupAbort?:AbortController; stopping: boolean; stopReason?: 'user' | 'barge-in'; modality?: string; notification?: boolean } = { stopping: false, modality: input.modality, notification: input.ingressKey?.startsWith('notification:') || input.ingressKey?.startsWith('question-review:') };
+    const active: { decision?: DecisionReceipt; turn?: ProcessTurn; evidenceAbort?:AbortController; setupAbort?:AbortController; stopping: boolean; stopReason?: 'user' | 'barge-in'; modality?: string; notification?: boolean; maintenance?: 'compact' } = { stopping: false, modality: input.modality, notification: input.ingressKey?.startsWith('notification:') || input.ingressKey?.startsWith('question-review:') };
     this.active.set(sessionId, active);
     let agentSession: SessionProcess | undefined, revoke: (() => void) | undefined;
     let transcriptCheckpoint: TranscriptCheckpoint | undefined;
@@ -1310,9 +1323,56 @@ export class AgentOrchestrationRuntime {
         receipt.conversationId, input.scope.principalId, admitted!.binding_id, JSON.stringify(preparedInputIds)) : [];
       const preparedRefs = preparedInputs.flatMap(row => JSON.parse(String(row.attachment_refs_json)) as string[]);
       if (preparedRefs.length) input = {...input, attachmentIds:[...new Set([...(input.attachmentIds ?? []), ...preparedRefs])]};
-      const cliSession = this.agent.type === 'app-agent'
-        ? await this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId))
-        : this.cliSessions.resolve(sessionId, this.agent.workspace);
+      // This turn's new images ride on top of the resumed transcript in the same request;
+      // images that context already holds are not re-sent (compaction forgets them all).
+      // Computer screenshots are attached only after the session is chosen (see the
+      // COMPUTER_PROMPT_SCREENSHOTS loop), so reserve every candidate at its size cap.
+      const screenshotReserve = MAX_SCREENSHOT_BASE64 * this.tasks.context(receipt.conversationId, input.scope.principalId, decision.decisionId)
+        .filter(task => task.gatewayTarget?.adapter === 'computer' && (task.pendingQuestion || this.store.get(
+          "SELECT 1 FROM notifications WHERE task_id=? AND decision_id=? AND status='assigned' LIMIT 1", task.taskId, decision.decisionId)))
+        .slice(0, COMPUTER_PROMPT_SCREENSHOTS).length;
+      const resolveCli = async (compacted: boolean) => {
+        const storedCli = this.store.get('SELECT cli_session_id FROM agent_cli_sessions WHERE session_id=?', sessionId);
+        const delivered = storedCli ? this.contextDelivery.deliveredImageRefs(receipt.conversationId, input.scope.principalId, String(admitted!.binding_id), String(storedCli.cli_session_id)) : new Set<string>();
+        const reserveBytes = screenshotReserve + await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds?.filter(ref => !delivered.has(ref)));
+        return this.agent.type === 'app-agent'
+          ? this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId), false, reserveBytes, compacted)
+          : this.cliSessions.resolve(sessionId, this.agent.workspace, false, reserveBytes, compacted);
+      };
+      let resetNoticeOperation: string | undefined;
+      let cliSession = await resolveCli(false);
+      if (cliSession.compact) {
+        // The ladder's byte trigger (see MAX_RESUMABLE_TRANSCRIPT_BYTES): compact natively now,
+        // while the compact request still fits, then re-check. A failed compaction is not this
+        // turn's failure; the re-check resumes if the turn still fits and resets only if not.
+        const conversation = this.store.get('SELECT * FROM conversations WHERE id=?', receipt.conversationId)!;
+        try { await this.nativeCompact(sessionId, conversation, cliSession.id, options.model, active); }
+        catch (error) {
+          if (active.stopping || this.closing) throw error;
+          this.cliSessions.compactionFailed(cliSession.id);
+          const code = (error as { code?: unknown } | null)?.code;
+          console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn', event: 'Byte-triggered context compaction failed', agentId: this.agent.id,
+            sessionId, cliSessionId: cliSession.id, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }));
+        }
+        cliSession = await resolveCli(true);
+      }
+      // Recorded right away: resolve() has already moved the mapping to the new id, so an
+      // interruption before the spawn must not lose the reason or the user's notice.
+      if (cliSession.fallback) {
+        // No silent failure: a session we had already started could not be continued, so this
+        // turn re-seeds history and pays a cache write. Record why before it happens.
+        this.store.transaction(() => this.store.appendEvent(receipt.conversationId, 'session.transcript_unavailable',
+          { sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
+        console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn',
+          event: 'Agent CLI session could not be resumed; reseeding history', agentId: this.agent.id,
+          sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
+        // Unlike the other fallbacks this one drops context the user can see (images, tool
+        // output), so tell them rather than letting the agent appear to forget.
+        if (cliSession.fallback === 'TRANSCRIPT_TOO_LARGE') {
+          try { resetNoticeOperation = `response:${await this.publishNotice(sessionId, receipt.conversationId, TRANSCRIPT_TOO_LARGE_NOTICE, true)}`; }
+          catch (error) { const code = (error as { code?: unknown } | null)?.code; console.warn('[orchestration] transcript reset notice not delivered', { sessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }); }
+        }
+      }
       const contextPlan = this.contextDelivery.begin({conversationId:receipt.conversationId,
         principalId:input.scope.principalId,bindingId:String(admitted!.binding_id),
         cliSessionId:cliSession.id,resume:cliSession.resume});
@@ -1581,19 +1641,12 @@ export class AgentOrchestrationRuntime {
         ticket.profile.cliSession = { id: cliSession.id, resume: cliSession.resume };
         if (cliSession.resume && this.agent.type !== 'app-agent') transcriptCheckpoint = await checkpointTranscript(transcriptPath(this.agent.workspace, cliSession.id));
         if (cliSession.resume && this.agent.type === 'app-agent') restoreContainerTranscript = await containerTranscriptCheckpoint((await this.executionAgent(input.scope.source, input.scope.chatId, sessionId)).container!,cliSession.id);
-        if (cliSession.fallback) {
-          // No silent failure: a session we had already started could not be continued, so this
-          // turn re-seeds history and pays a cache write. Record why before it happens.
-          this.store.transaction(() => this.store.appendEvent(receipt.conversationId, 'session.transcript_unavailable',
-            { sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
-          console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn',
-            event: 'Agent CLI session could not be resumed; reseeding history', agentId: this.agent.id,
-            sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
-        }
       }
       ticket.profile.excludedHistoryOperationIds = this.store.all(`SELECT r.id FROM assistant_responses r
         JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.session_id=? AND r.state='failed'`, sessionId)
         .map(row => `response:${row.id}`)
+        // The reset notice is for the user; seeded into the fresh context it reads as the agent's own reply.
+        .concat(resetNoticeOperation ? [resetNoticeOperation] : [])
         // This turn's own inputs are already persisted, and the prompt delivers them as the current
         // message; seeding them too would end the history on an unanswered user turn.
         .concat(decision.inputIds.map(id => `input:${id}`));
@@ -1608,7 +1661,7 @@ export class AgentOrchestrationRuntime {
       const endScreenshots:Array<{taskId:string;capturedAt:number;data:string}>=[];
       const controlEvidence:Array<{taskId:string;revision:number;requestId?:string;observedAt:number;imageRef:string;state:unknown}>=[];
       const computerImageContext:Array<{taskId:string;observedAt:number;imageRef?:string;screenshotError?:string;state:unknown}>=[];
-      for(const row of taskCandidates.filter(t=>t.gatewayTarget?.adapter==='computer'&&(reportingTasks.has(t.taskId)||t.pendingQuestion)).slice(0,2)){
+      for(const row of taskCandidates.filter(t=>t.gatewayTarget?.adapter==='computer'&&(reportingTasks.has(t.taskId)||t.pendingQuestion)).slice(0,COMPUTER_PROMPT_SCREENSHOTS)){
         const task=this.store.task(row.taskId);if(!task||task.ownerPrincipalId!==input.scope.principalId||task.conversationId!==receipt.conversationId)continue;
         // Read the same fresh, scoped screen that task_status would fetch, before
         // inference. This avoids an extra model/tool round trip per UI action.

@@ -12,6 +12,26 @@ function imageMime(bytes: Buffer): InputImage['source']['media_type'] | undefine
   if (/^GIF8[79]a$/.test(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif';
   if (bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP') return 'image/webp';
 }
+/** The base64 bytes loadInputImages would add to this turn's request, without reading the
+ * images: the same type sniffing and limits, from file sizes. Refs that would not be sent
+ * (unreadable, not an image, over a limit) count as zero. */
+export async function inputImageBytes(agentsRoot: string, agentId: string, refs: string[] = []): Promise<number> {
+  let total = 0, count = 0;
+  for (const ref of [...new Set(refs)]) {
+    try {
+      const file = await open(MediaStore.resolvePath(agentsRoot, agentId, ref), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES || total + stat.size > MAX_TURN_BYTES || count >= MAX_IMAGES) continue;
+        const header = Buffer.alloc(12);
+        await file.read(header, 0, header.length, 0);
+        if (!imageMime(header)) continue;
+        total += stat.size; count++;
+      } finally { await file.close(); }
+    } catch { /* not sent */ }
+  }
+  return Math.ceil(total * 4 / 3);
+}
 /** Load only scoped ingress media. Keep original refs in storage and worker context;
  * base64 lives only in the transient inference request. Do not silently omit images. */
 export async function loadInputImages(agentsRoot: string, agentId: string, refs: string[] = []): Promise<{
