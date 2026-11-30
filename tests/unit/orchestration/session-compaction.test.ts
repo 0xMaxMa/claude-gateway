@@ -84,7 +84,7 @@ test('missing native transcript is skipped without rewriting chat history',async
 });
 test('a transcript too large to send is skipped, not reported as a failed run',async()=>{
   seed();
-  const {manager}=maintenance({compact:async()=>{throw Object.assign(new Error('too large'),{code:'TRANSCRIPT_TOO_LARGE'});}});
+  const {manager}=maintenance({compact:async()=>{throw Object.assign(new Error('too large'),{code:'CLI_TRANSCRIPT_TOO_LARGE'});}});
   const run=await manager.run(cfg);expect(run.status).toBe('completed');
   expect(run.items[0]).toMatchObject({status:'skipped',reason:'transcript_too_large'});
   expect(run.items[0].errorCode).toBeUndefined();

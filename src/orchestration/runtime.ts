@@ -587,10 +587,11 @@ export class AgentOrchestrationRuntime {
     const match = this.store.get("SELECT id FROM conversations WHERE agent_session_id=? AND source=? AND chat_id=? AND thread_key=? AND status='active'", sessionId, source, chatId, threadKey);
     if (match) await this.publishNotice(sessionId, String(match.id), text, true);
   }
-  private async publishNotice(sessionId: string, conversationId: string, text: string, deliver: boolean): Promise<void> {
+  private async publishNotice(sessionId: string, conversationId: string, text: string, deliver: boolean): Promise<string> {
     const responseId = this.decisions.notice(conversationId, text, deliver);
     await this.history.write(`response:${responseId}`);
     this.publishText(sessionId, responseId, text, true);
+    return responseId;
   }
   ownsSession(sessionId: string): boolean { return Boolean(this.store.get('SELECT id FROM conversations WHERE agent_session_id=?', sessionId)); }
   ownsChannelIngress(source: string): boolean {
@@ -1310,8 +1311,12 @@ export class AgentOrchestrationRuntime {
         receipt.conversationId, input.scope.principalId, admitted!.binding_id, JSON.stringify(preparedInputIds)) : [];
       const preparedRefs = preparedInputs.flatMap(row => JSON.parse(String(row.attachment_refs_json)) as string[]);
       if (preparedRefs.length) input = {...input, attachmentIds:[...new Set([...(input.attachmentIds ?? []), ...preparedRefs])]};
-      // This turn's own images ride on top of the resumed transcript in the same request.
-      const reserveBytes = await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds);
+      // This turn's new images ride on top of the resumed transcript in the same request;
+      // images that context already holds are not re-sent.
+      const storedCli = this.store.get('SELECT cli_session_id FROM agent_cli_sessions WHERE session_id=?', sessionId);
+      const delivered = storedCli ? this.contextDelivery.deliveredImageRefs(receipt.conversationId, input.scope.principalId, String(admitted!.binding_id), String(storedCli.cli_session_id)) : new Set<string>();
+      const reserveBytes = await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds?.filter(ref => !delivered.has(ref)));
+      let resetNoticeOperation: string | undefined;
       const cliSession = this.agent.type === 'app-agent'
         ? await this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId), false, reserveBytes)
         : this.cliSessions.resolve(sessionId, this.agent.workspace, false, reserveBytes);
@@ -1328,7 +1333,7 @@ export class AgentOrchestrationRuntime {
         // Unlike the other fallbacks this one drops context the user can see (images, tool
         // output), so tell them rather than letting the agent appear to forget.
         if (cliSession.fallback === 'TRANSCRIPT_TOO_LARGE') {
-          try { await this.publishNotice(sessionId, receipt.conversationId, TRANSCRIPT_TOO_LARGE_NOTICE, true); }
+          try { resetNoticeOperation = `response:${await this.publishNotice(sessionId, receipt.conversationId, TRANSCRIPT_TOO_LARGE_NOTICE, true)}`; }
           catch (error) { const code = (error as { code?: unknown } | null)?.code; console.warn('[orchestration] transcript reset notice not delivered', { sessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }); }
         }
       }
@@ -1604,6 +1609,8 @@ export class AgentOrchestrationRuntime {
       ticket.profile.excludedHistoryOperationIds = this.store.all(`SELECT r.id FROM assistant_responses r
         JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.session_id=? AND r.state='failed'`, sessionId)
         .map(row => `response:${row.id}`)
+        // The reset notice is for the user; seeded into the fresh context it reads as the agent's own reply.
+        .concat(resetNoticeOperation ? [resetNoticeOperation] : [])
         // This turn's own inputs are already persisted, and the prompt delivers them as the current
         // message; seeding them too would end the history on an unanswered user turn.
         .concat(decision.inputIds.map(id => `input:${id}`));

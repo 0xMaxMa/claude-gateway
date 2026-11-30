@@ -137,7 +137,7 @@ export class SessionCompaction {
           item.errorCode=typeof code==='string'&&/^[A-Z_0-9]{1,80}$/.test(code)?code:'COMPACTION_FAILED';
           // Too large to send at all until the next user turn resets the session, which also
           // writes a new measurement: keep the mark so later nights skip it, and free its slot.
-          if(code==='TRANSCRIPT_TOO_LARGE'){item.status='skipped';item.reason='transcript_too_large';delete item.errorCode;attempted--;}
+          if(code==='CLI_TRANSCRIPT_TOO_LARGE'){item.status='skipped';item.reason='transcript_too_large';delete item.errorCode;attempted--;}
           else {
             // Known failure may retry on a later night, never in this sweep.
             this.store.run('DELETE FROM session_compaction_marks WHERE session_id=? AND measurement_id=?',sessionId,measured.id);

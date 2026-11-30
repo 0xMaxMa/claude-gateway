@@ -159,6 +159,8 @@ describe('AgentCliSessions', () => {
     expect(statSync(file).size).toBeGreaterThan(15 * 1024 * 1024);
     expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
     // This turn's own images ride in the same request and count against the limit.
+    // Images that alone fill the limit would not fit a fresh session either: they do not reset it.
+    expect(sessions.resolve('session-a', cwd, false, 9 * 1024 * 1024)).toEqual({ id: first.id, resume: true });
     expect(sessions.resolve('session-a', cwd, false, 4 * 1024 * 1024)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
   });
 
@@ -188,10 +190,10 @@ describe('agent decision turns over one CLI session', () => {
     const gateway = { gateway: { orchestration: true, headless: true }, agents: [agent] } as GatewayConfig;
     const sessions = new SessionStore(root), history = HistoryDB.forAgent(root, 'a'), sid = randomUUID();
     await sessions.ensureApiSession('a', 'chat', sid);
-    const observed: Array<RuntimeProfile['cliSession']> = [];
+    const observed: Array<RuntimeProfile['cliSession']> = [], excluded: string[][] = [];
     const runtime = await AgentOrchestrationRuntime.open(agent, gateway, dir, sessions, history, {
       createAgentSession: async (_id, profile) => {
-        observed.push(profile.cliSession);
+        observed.push(profile.cliSession); excluded.push(profile.excludedHistoryOperationIds ?? []);
         return Object.assign(new EventEmitter(), {
           start: async () => {}, stop: async () => {},
           sendMessage: function (this: EventEmitter) { this.emit('output', JSON.stringify({ type: 'result', result: 'Done.' })); },
@@ -206,15 +208,17 @@ describe('agent decision turns over one CLI session', () => {
       const oversized = writeTranscript(workspace, observed[0]!.id);
       appendFileSync(oversized, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(11 * 1024 * 1024) } }) + '\n');
       // /compact would send the same oversized body, so it is refused with the real reason.
-      await expect(runtime.compactSession(sid)).rejects.toMatchObject({ code: 'TRANSCRIPT_TOO_LARGE' });
+      await expect(runtime.compactSession(sid)).rejects.toMatchObject({ code: 'CLI_TRANSCRIPT_TOO_LARGE' });
       await send();
       // Never --resume: a fresh id means SessionProcess seeds the recent history instead.
       expect(observed[1]).toMatchObject({ resume: false });
       expect(observed[1]!.id).not.toBe(observed[0]!.id);
       const events = runtime.store.all("SELECT payload_json FROM conversation_events WHERE type='session.transcript_unavailable'");
       expect(events.map(row => JSON.parse(String(row.payload_json)).payload.reason)).toEqual(['TRANSCRIPT_TOO_LARGE']);
-      const notices = runtime.store.all("SELECT r.generated_text FROM assistant_responses r JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.kind='notice'");
+      const notices = runtime.store.all("SELECT r.id,r.generated_text FROM assistant_responses r JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.kind='notice'");
       expect(notices.map(row => String(row.generated_text))).toEqual([expect.stringContaining('too large')]);
+      // The notice is for the user; the reseeded context must not read it as the agent's own reply.
+      expect(excluded[1]).toContain(`response:${notices[0].id}`);
     } finally {
       warn.mockRestore();
       for (const id of observed) { if (id) { try { unlinkSync(transcriptPath(workspace, id.id)); } catch { /* not written */ } } }

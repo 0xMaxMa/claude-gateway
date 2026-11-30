@@ -53,6 +53,13 @@ export class ContextDelivery {
     });
   }
 
+  /** Image refs already delivered into `cliSessionId`'s context: a resume does not re-send them. */
+  deliveredImageRefs(conversationId: string, principalId: string, bindingId: string, cliSessionId: string): Set<string> {
+    const row = this.store.get('SELECT cli_session_id,fingerprints_json FROM context_delivery WHERE conversation_id=? AND principal_id=? AND binding_id=?', conversationId, principalId, bindingId);
+    if (!row || row.cli_session_id !== cliSessionId) return new Set();
+    return new Set((JSON.parse(String(row.fingerprints_json)) as Array<[string, string]>)
+      .map(([id]) => JSON.parse(id) as [string, string]).filter(([bucket]) => bucket === 'image-ref').map(([, ref]) => ref));
+  }
   begin(scope: ContextDeliveryScope): ContextDeliveryPlan {
     const { conversationId, principalId, bindingId, cliSessionId, resume } = scope;
     const store = this.store;

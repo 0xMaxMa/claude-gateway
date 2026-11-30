@@ -97,8 +97,8 @@ export class AgentCliSessions {
       updated_at INTEGER NOT NULL)`);
   }
 
-  /** Decide the CLI session for the next decision turn of `sessionId`, running in `cwd`. */
-  /** `reserveBytes` is what this turn adds on top of the transcript (its own images). */
+  /** Decide the CLI session for the next decision turn of `sessionId`, running in `cwd`.
+   * `reserveBytes` is what this turn adds on top of the transcript (its new images). */
   resolve(sessionId: string, cwd: string, requireExisting = false, reserveBytes = 0): CliSessionDecision {
     const start = (fallback?: CliSessionFallback) => {
       if (requireExisting) throw new OrchestrationError('NO_CLI_SESSION', 'No existing Claude Code transcript to compact. Chat history was not changed.');
@@ -148,7 +148,7 @@ export class AgentCliSessions {
     if (state === 'present') return { id, resume: true };
     if (state === 'missing') return start('TRANSCRIPT_UNAVAILABLE');
     // /compact would send the same oversized body; keep the mapping and say why.
-    if (requireExisting) throw new OrchestrationError('TRANSCRIPT_TOO_LARGE', TRANSCRIPT_TOO_LARGE_TO_COMPACT);
+    if (requireExisting) throw new OrchestrationError('CLI_TRANSCRIPT_TOO_LARGE', TRANSCRIPT_TOO_LARGE_TO_COMPACT);
     return start('TRANSCRIPT_TOO_LARGE');
   }
 }
@@ -158,9 +158,19 @@ const TRANSCRIPT_TOO_LARGE_TO_COMPACT = 'The Claude Code context is too large to
 /** Shown to the user when a turn could not resume because the transcript is too large. */
 export const TRANSCRIPT_TOO_LARGE_NOTICE = 'This conversation\'s working context grew too large for the provider (over its 10 MiB request limit, usually from many images), so it was reset to a fresh session. Recent messages were reloaded as text; earlier images and tool output are no longer in context. Your chat history is unchanged.';
 
-/** An unreadable host transcript is treated as missing, so the turn starts fresh. */
+/** The transcript's share of the request limit. When this turn's images alone use it up, a
+ * fresh session cannot make the request fit either, so they do not decide the reset. */
+function transcriptBudget(reserveBytes: number): number {
+  return reserveBytes < MAX_RESUMABLE_TRANSCRIPT_BYTES ? MAX_RESUMABLE_TRANSCRIPT_BYTES - reserveBytes : MAX_RESUMABLE_TRANSCRIPT_BYTES;
+}
+
+/** An unreadable host transcript is treated as missing, so the turn starts fresh, as before. */
 function hostTranscriptState(cwd: string, cliSessionId: string, reserveBytes = 0): TranscriptState {
-  try { return transcriptState(transcriptPath(cwd, cliSessionId), MAX_RESUMABLE_TRANSCRIPT_BYTES - reserveBytes); } catch { return 'missing'; }
+  try { return transcriptState(transcriptPath(cwd, cliSessionId), transcriptBudget(reserveBytes)); } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    console.warn('[orchestration] CLI transcript probe failed; treating it as unavailable', { cliSessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' });
+    return 'missing';
+  }
 }
 
 /** The same probe inside the container (cwd /workspace). A Docker failure is not a
@@ -170,7 +180,7 @@ export async function containerTranscriptState(container: string, cliSessionId: 
       const path=require('path');
       const root=process.env.CLAUDE_CONFIG_DIR||path.join(process.argv[2],'.claude');
       const file=path.join(root,'projects','-workspace',process.argv[1]+'.jsonl');
-      process.stdout.write((${transcriptState.toString()})(file,${MAX_RESUMABLE_TRANSCRIPT_BYTES - reserveBytes}));
+      process.stdout.write((${transcriptState.toString()})(file,${transcriptBudget(reserveBytes)}));
     `, [cliSessionId, homedir()]);
   if (result !== 'present' && result !== 'missing' && result !== 'too_large') throw new OrchestrationError('CONTAINER_TRANSCRIPT_CHECK_FAILED');
   return result;

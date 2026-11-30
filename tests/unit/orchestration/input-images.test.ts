@@ -47,8 +47,10 @@ test('enforces aggregate bytes before allocating another image', async () => {
   expect(result.images).toHaveLength(4); expect(result.unavailable.map(item => item.ref)).toEqual([refs[4]]);
 });
 test('estimates the base64 bytes a turn adds, ignoring refs that would not be sent', async () => {
-  writeFileSync(join(root, 'a/media/c/photo.png'), Buffer.alloc(3 * 1024 * 1024));
+  writeFileSync(join(root, 'a/media/c/photo.png'), Buffer.concat([png, Buffer.alloc(3 * 1024 * 1024 - png.length)]));
+  writeFileSync(join(root, 'a/media/c/doc.pdf'), Buffer.concat([Buffer.from('%PDF-1.7'), Buffer.alloc(1024 * 1024)]));
   writeFileSync(join(root, 'private.png'), png);
-  expect(await inputImageBytes(root, 'a', ['media/c/photo.png', 'media/c/photo.png', 'media/c/missing.png', '../../private.png'])).toBe(4 * 1024 * 1024);
+  // Documents, duplicates, missing files and escaping refs are never sent as images.
+  expect(await inputImageBytes(root, 'a', ['media/c/photo.png', 'media/c/photo.png', 'media/c/doc.pdf', 'media/c/missing.png', '../../private.png'])).toBe(4 * 1024 * 1024);
   expect(await inputImageBytes(root, 'a')).toBe(0);
 });
