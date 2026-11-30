@@ -146,6 +146,32 @@ describe('AgentCliSessions', () => {
     expect(sessions.resolve('session-a', cwd)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
   });
 
+  it('counts only what --resume re-sends, not line metadata, toolUseResult copies or sidechains', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    const big = 'b'.repeat(5 * 1024 * 1024);
+    // ~5 MiB sent, but ~10 MiB on disk: the tool output is stored twice on the line.
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] }, toolUseResult: { stdout: big } }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'assistant', isSidechain: true, message: { role: 'assistant', content: big } }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: big } }) + '\n');
+    expect(statSync(file).size).toBeGreaterThan(15 * 1024 * 1024);
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
+    // This turn's own images ride in the same request and count against the limit.
+    expect(sessions.resolve('session-a', cwd, false, 4 * 1024 * 1024)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+  });
+
+  it('only a top-level compact_boundary record ends the scan, not one nested in tool output', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(11 * 1024 * 1024) } }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'parsed' }] }, toolUseResult: { records: [{ type: 'system', subtype: 'compact_boundary' }] } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+  });
+
   it('recognises only Claude Code\'s own refusal to resume', () => {
     expect(resumeRejected('No conversation found with session ID: 123')).toBe(true);
     expect(resumeRejected('Error: Session ID 123 is already in use.')).toBe(false);

@@ -20,28 +20,52 @@ export const MAX_RESUMABLE_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
 
 export type TranscriptState = 'missing' | 'present' | 'too_large';
 
-/** Classify a transcript for `--resume`. Only the bytes after the last compact_boundary
- * count, because that is all the CLI re-sends; the marker cannot match inside a message,
- * where JSON escapes its quotes. An empty file is as unresumable as a missing one. A probe
- * error other than ENOENT throws. Self-contained so it also runs inside a container. */
+/** Classify a transcript for `--resume` by the bytes the CLI would re-send: the `message`
+ * (or `attachment`) of each main-chain line after the last compact_boundary. Line metadata,
+ * the duplicated `toolUseResult` copy and sidechain lines are not sent, so the file itself
+ * overstates the request. Lines are scanned backwards in chunks and the scan stops at the
+ * boundary or once the limit is passed. An empty file is as unresumable as a missing one;
+ * a probe error other than ENOENT throws. Self-contained so it also runs in a container. */
 export function transcriptState(file: string, maxBytes: number): TranscriptState {
   const fs = require('fs');
-  let size: number;
-  try {
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size === 0) return 'missing';
-    size = stat.size;
-  } catch (error) {
+  let fd: number;
+  try { fd = fs.openSync(file, 'r'); } catch (error) {
     if ((error as { code?: string }).code === 'ENOENT') return 'missing';
     throw error;
   }
-  if (size <= maxBytes) return 'present';
-  // Only a boundary inside the last maxBytes can make the transcript resumable, so read
-  // just that tail: a long-lived, often-compacted transcript can be far larger.
-  const marker = '"subtype":"compact_boundary"', tail = Buffer.alloc(maxBytes);
-  const fd = fs.openSync(file, 'r');
-  try { fs.readSync(fd, tail, 0, maxBytes, size - maxBytes); } finally { fs.closeSync(fd); }
-  return tail.lastIndexOf(marker) >= 0 ? 'present' : 'too_large';
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return 'missing';
+    if (stat.size <= maxBytes) return 'present';
+    let sent = 0;
+    /** True once the scan can stop: a boundary, or already over the limit. */
+    const stop = (line: Buffer): boolean => {
+      if (!line.length) return false;
+      let row: { type?: unknown; subtype?: unknown; isSidechain?: unknown; message?: unknown; attachment?: unknown };
+      try { row = JSON.parse(line.toString('utf8')); } catch { sent += line.length; return sent > maxBytes; }
+      if (row.type === 'system' && row.subtype === 'compact_boundary') return true;
+      const payload = row.message ?? row.attachment;
+      if (!row.isSidechain && payload !== undefined) sent += Buffer.byteLength(JSON.stringify(payload));
+      return sent > maxBytes;
+    };
+    let position = stat.size, carry = Buffer.alloc(0);
+    while (position > 0) {
+      const length = Math.min(1024 * 1024, position);
+      position -= length;
+      const chunk = Buffer.allocUnsafe(length);
+      fs.readSync(fd, chunk, 0, length, position);
+      const data = Buffer.concat([chunk, carry]);
+      let end = data.length;
+      for (let i = end - 1; i >= 0; i--) {
+        if (data[i] !== 10) continue;
+        if (stop(data.subarray(i + 1, end))) return sent > maxBytes ? 'too_large' : 'present';
+        end = i;
+      }
+      carry = data.subarray(0, end);
+    }
+    stop(carry);
+    return sent > maxBytes ? 'too_large' : 'present';
+  } finally { fs.closeSync(fd); }
 }
 
 export interface CliSessionDecision {
@@ -74,7 +98,8 @@ export class AgentCliSessions {
   }
 
   /** Decide the CLI session for the next decision turn of `sessionId`, running in `cwd`. */
-  resolve(sessionId: string, cwd: string, requireExisting = false): CliSessionDecision {
+  /** `reserveBytes` is what this turn adds on top of the transcript (its own images). */
+  resolve(sessionId: string, cwd: string, requireExisting = false, reserveBytes = 0): CliSessionDecision {
     const start = (fallback?: CliSessionFallback) => {
       if (requireExisting) throw new OrchestrationError('NO_CLI_SESSION', 'No existing Claude Code transcript to compact. Chat history was not changed.');
       return this.start(sessionId, cwd, fallback);
@@ -85,14 +110,14 @@ export class AgentCliSessions {
       // A different working directory means a different project slug, so the stored id
       // names a transcript this process would not be resuming into.
       if (String(row.cwd) !== cwd) return start('WORKSPACE_CHANGED');
-      return this.decide(hostTranscriptState(cwd, previous), previous, start, requireExisting);
+      return this.decide(hostTranscriptState(cwd, previous, reserveBytes), previous, start, requireExisting);
     }
     return start();
   }
 
   /** Probe in the exact execution boundary; a Docker failure is not a missing
    * transcript and must never trigger host execution or silently discard history. */
-  async resolveContainer(sessionId: string, agent: AgentConfig, requireExisting = false): Promise<CliSessionDecision> {
+  async resolveContainer(sessionId: string, agent: AgentConfig, requireExisting = false, reserveBytes = 0): Promise<CliSessionDecision> {
     await validateContainer(agent);
     const cwd = `container:${agent.container}:/workspace`;
     const start = (fallback?: CliSessionFallback) => {
@@ -103,14 +128,7 @@ export class AgentCliSessions {
     if (!row) return start();
     if (row.cwd !== cwd) return start('WORKSPACE_CHANGED');
     const id = String(row.cli_session_id);
-    const result = await containerNode(agent.container!, `
-      const path=require('path');
-      const root=process.env.CLAUDE_CONFIG_DIR||path.join(process.argv[2],'.claude');
-      const file=path.join(root,'projects','-workspace',process.argv[1]+'.jsonl');
-      process.stdout.write((${transcriptState.toString()})(file,${MAX_RESUMABLE_TRANSCRIPT_BYTES}));
-    `,[id,homedir()]);
-    if (result !== 'present' && result !== 'missing' && result !== 'too_large') throw new OrchestrationError('CONTAINER_TRANSCRIPT_CHECK_FAILED');
-    return this.decide(result, id, start, requireExisting);
+    return this.decide(await containerTranscriptState(agent.container!, id, reserveBytes), id, start, requireExisting);
   }
 
   /** A turn observed the CLI refusing the stored id; the next turn must start fresh. */
@@ -141,8 +159,21 @@ const TRANSCRIPT_TOO_LARGE_TO_COMPACT = 'The Claude Code context is too large to
 export const TRANSCRIPT_TOO_LARGE_NOTICE = 'This conversation\'s working context grew too large for the provider (over its 10 MiB request limit, usually from many images), so it was reset to a fresh session. Recent messages were reloaded as text; earlier images and tool output are no longer in context. Your chat history is unchanged.';
 
 /** An unreadable host transcript is treated as missing, so the turn starts fresh. */
-function hostTranscriptState(cwd: string, cliSessionId: string): TranscriptState {
-  try { return transcriptState(transcriptPath(cwd, cliSessionId), MAX_RESUMABLE_TRANSCRIPT_BYTES); } catch { return 'missing'; }
+function hostTranscriptState(cwd: string, cliSessionId: string, reserveBytes = 0): TranscriptState {
+  try { return transcriptState(transcriptPath(cwd, cliSessionId), MAX_RESUMABLE_TRANSCRIPT_BYTES - reserveBytes); } catch { return 'missing'; }
+}
+
+/** The same probe inside the container (cwd /workspace). A Docker failure is not a
+ * missing transcript, so it throws instead of guessing. */
+export async function containerTranscriptState(container: string, cliSessionId: string, reserveBytes = 0): Promise<TranscriptState> {
+  const result = await containerNode(container, `
+      const path=require('path');
+      const root=process.env.CLAUDE_CONFIG_DIR||path.join(process.argv[2],'.claude');
+      const file=path.join(root,'projects','-workspace',process.argv[1]+'.jsonl');
+      process.stdout.write((${transcriptState.toString()})(file,${MAX_RESUMABLE_TRANSCRIPT_BYTES - reserveBytes}));
+    `, [cliSessionId, homedir()]);
+  if (result !== 'present' && result !== 'missing' && result !== 'too_large') throw new OrchestrationError('CONTAINER_TRANSCRIPT_CHECK_FAILED');
+  return result;
 }
 
 /** Worker CLIs resume a pooled transcript; the same size limit applies to them. */

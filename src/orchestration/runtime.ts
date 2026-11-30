@@ -45,7 +45,7 @@ import { answersLiveVoice, withLiveVoiceTranscript } from './live-voice-transcri
 import { taskReport } from './task-report';
 import { TelegramToolStatus } from './telegram-tool-status';
 import { ChannelActivity } from './channel-activity';
-import { loadInputImages } from './input-images';
+import { inputImageBytes, loadInputImages } from './input-images';
 import { LineLoading } from './line-loading';
 import {applyGatewayOrchestration} from './gateway-config';
 import { ChannelControls } from './channel-controls';
@@ -1310,9 +1310,28 @@ export class AgentOrchestrationRuntime {
         receipt.conversationId, input.scope.principalId, admitted!.binding_id, JSON.stringify(preparedInputIds)) : [];
       const preparedRefs = preparedInputs.flatMap(row => JSON.parse(String(row.attachment_refs_json)) as string[]);
       if (preparedRefs.length) input = {...input, attachmentIds:[...new Set([...(input.attachmentIds ?? []), ...preparedRefs])]};
+      // This turn's own images ride on top of the resumed transcript in the same request.
+      const reserveBytes = await inputImageBytes(join(this.agent.workspace, '../..'), this.agent.id, input.attachmentIds);
       const cliSession = this.agent.type === 'app-agent'
-        ? await this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId))
-        : this.cliSessions.resolve(sessionId, this.agent.workspace);
+        ? await this.cliSessions.resolveContainer(sessionId, await this.executionAgent(input.scope.source, input.scope.chatId, sessionId), false, reserveBytes)
+        : this.cliSessions.resolve(sessionId, this.agent.workspace, false, reserveBytes);
+      // Recorded right away: resolve() has already moved the mapping to the new id, so an
+      // interruption before the spawn must not lose the reason or the user's notice.
+      if (cliSession.fallback) {
+        // No silent failure: a session we had already started could not be continued, so this
+        // turn re-seeds history and pays a cache write. Record why before it happens.
+        this.store.transaction(() => this.store.appendEvent(receipt.conversationId, 'session.transcript_unavailable',
+          { sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
+        console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn',
+          event: 'Agent CLI session could not be resumed; reseeding history', agentId: this.agent.id,
+          sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
+        // Unlike the other fallbacks this one drops context the user can see (images, tool
+        // output), so tell them rather than letting the agent appear to forget.
+        if (cliSession.fallback === 'TRANSCRIPT_TOO_LARGE') {
+          try { await this.publishNotice(sessionId, receipt.conversationId, TRANSCRIPT_TOO_LARGE_NOTICE, true); }
+          catch (error) { const code = (error as { code?: unknown } | null)?.code; console.warn('[orchestration] transcript reset notice not delivered', { sessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }); }
+        }
+      }
       const contextPlan = this.contextDelivery.begin({conversationId:receipt.conversationId,
         principalId:input.scope.principalId,bindingId:String(admitted!.binding_id),
         cliSessionId:cliSession.id,resume:cliSession.resume});
@@ -1581,21 +1600,6 @@ export class AgentOrchestrationRuntime {
         ticket.profile.cliSession = { id: cliSession.id, resume: cliSession.resume };
         if (cliSession.resume && this.agent.type !== 'app-agent') transcriptCheckpoint = await checkpointTranscript(transcriptPath(this.agent.workspace, cliSession.id));
         if (cliSession.resume && this.agent.type === 'app-agent') restoreContainerTranscript = await containerTranscriptCheckpoint((await this.executionAgent(input.scope.source, input.scope.chatId, sessionId)).container!,cliSession.id);
-        if (cliSession.fallback) {
-          // No silent failure: a session we had already started could not be continued, so this
-          // turn re-seeds history and pays a cache write. Record why before it happens.
-          this.store.transaction(() => this.store.appendEvent(receipt.conversationId, 'session.transcript_unavailable',
-            { sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
-          console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn',
-            event: 'Agent CLI session could not be resumed; reseeding history', agentId: this.agent.id,
-            sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
-          // Unlike the other fallbacks this one drops context the user can see (images, tool
-          // output), so tell them rather than letting the agent appear to forget.
-          if (cliSession.fallback === 'TRANSCRIPT_TOO_LARGE') {
-            try { await this.publishNotice(sessionId, receipt.conversationId, TRANSCRIPT_TOO_LARGE_NOTICE, true); }
-            catch (error) { const code = (error as { code?: unknown } | null)?.code; console.warn('[orchestration] transcript reset notice not delivered', { sessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }); }
-          }
-        }
       }
       ticket.profile.excludedHistoryOperationIds = this.store.all(`SELECT r.id FROM assistant_responses r
         JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.session_id=? AND r.state='failed'`, sessionId)

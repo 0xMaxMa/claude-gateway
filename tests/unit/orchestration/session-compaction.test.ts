@@ -88,6 +88,8 @@ test('a transcript too large to send is skipped, not reported as a failed run',a
   const run=await manager.run(cfg);expect(run.status).toBe('completed');
   expect(run.items[0]).toMatchObject({status:'skipped',reason:'transcript_too_large'});
   expect(run.items[0].errorCode).toBeUndefined();
+  // The refusal holds until the next user turn writes a new measurement: keep the mark.
+  expect(store.all('SELECT * FROM session_compaction_marks')).toHaveLength(1);
 });
 test('a crashed in-flight run is reported interrupted and cannot repeat its stale measurement',async()=>{
   seed();maintenance();

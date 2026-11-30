@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, truncateSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { loadInputImages } from '../../../src/orchestration/input-images';
+import { inputImageBytes, loadInputImages } from '../../../src/orchestration/input-images';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6L9sAAAAASUVORK5CYII=', 'base64');
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'input-images-')); mkdirSync(join(root, 'a/media/c'), { recursive: true }); });
@@ -45,4 +45,10 @@ test('enforces aggregate bytes before allocating another image', async () => {
   for (const ref of refs) { writeFileSync(join(root, 'a', ref), png); truncateSync(join(root, 'a', ref), 5 * 1024 * 1024); }
   const result = await loadInputImages(root, 'a', refs);
   expect(result.images).toHaveLength(4); expect(result.unavailable.map(item => item.ref)).toEqual([refs[4]]);
+});
+test('estimates the base64 bytes a turn adds, ignoring refs that would not be sent', async () => {
+  writeFileSync(join(root, 'a/media/c/photo.png'), Buffer.alloc(3 * 1024 * 1024));
+  writeFileSync(join(root, 'private.png'), png);
+  expect(await inputImageBytes(root, 'a', ['media/c/photo.png', 'media/c/photo.png', 'media/c/missing.png', '../../private.png'])).toBe(4 * 1024 * 1024);
+  expect(await inputImageBytes(root, 'a')).toBe(0);
 });
