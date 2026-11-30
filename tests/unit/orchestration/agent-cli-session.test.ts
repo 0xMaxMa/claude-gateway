@@ -129,8 +129,20 @@ describe('AgentCliSessions', () => {
     appendFileSync(file, JSON.stringify({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' }) + '\n');
     appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'after compaction' } }) + '\n');
     expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
+    // Growth after that compaction counts again once it alone passes the limit.
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'z'.repeat(9 * 1024 * 1024) } }) + '\n');
+    const reset = sessions.resolve('session-a', cwd);
+    expect(reset).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+    written.push(transcriptPath(cwd, reset.id));
+  });
+
+  it('never mistakes a message that quotes the boundary marker for a compaction', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
     // A string that merely mentions the marker is escaped JSON, never a boundary.
-    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: '"subtype":"compact_boundary"' + 'y'.repeat(11 * 1024 * 1024) } }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'y'.repeat(11 * 1024 * 1024) + '"subtype":"compact_boundary"' } }) + '\n');
     expect(sessions.resolve('session-a', cwd)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
   });
 

@@ -138,6 +138,8 @@ export class SessionCompaction {
           // Known failure may retry on a later night, never in this sweep.
           this.store.run('DELETE FROM session_compaction_marks WHERE session_id=? AND measurement_id=?',sessionId,measured.id);
           if(code==='NO_CLI_SESSION'){item.status='skipped';item.reason='missing_transcript';delete item.errorCode;}
+          // Too large to send at all; the next user turn resets the session instead.
+          else if(code==='TRANSCRIPT_TOO_LARGE'){item.status='skipped';item.reason='transcript_too_large';delete item.errorCode;}
           else status='partial_failure';
         }
         item.endedAt=Date.now();save(item);

@@ -36,8 +36,12 @@ export function transcriptState(file: string, maxBytes: number): TranscriptState
     throw error;
   }
   if (size <= maxBytes) return 'present';
-  const boundary = (fs.readFileSync(file) as Buffer).lastIndexOf('"subtype":"compact_boundary"');
-  return boundary >= 0 && size - boundary <= maxBytes ? 'present' : 'too_large';
+  // Only a boundary inside the last maxBytes can make the transcript resumable, so read
+  // just that tail: a long-lived, often-compacted transcript can be far larger.
+  const marker = '"subtype":"compact_boundary"', tail = Buffer.alloc(maxBytes);
+  const fd = fs.openSync(file, 'r');
+  try { fs.readSync(fd, tail, 0, maxBytes, size - maxBytes); } finally { fs.closeSync(fd); }
+  return tail.lastIndexOf(marker) >= 0 ? 'present' : 'too_large';
 }
 
 export interface CliSessionDecision {
