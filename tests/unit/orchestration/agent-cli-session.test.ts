@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, unlinkSync } from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, unlinkSync, appendFileSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
@@ -101,6 +101,39 @@ describe('AgentCliSessions', () => {
     expect(restarted.fallback).toBeUndefined();
   });
 
+  // provider.getpod.ai rejects request bodies over 10 MiB with a misleading
+  // "400 missing or invalid model field"; resuming such a transcript fails every turn.
+  it('does not resume a transcript whose resumed context exceeds the request size limit', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    // One ~11 MiB line stands in for a turn that carried several large images.
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(11 * 1024 * 1024) } }) + '\n');
+    expect(statSync(file).size).toBeGreaterThan(10 * 1024 * 1024);
+    const recovered = sessions.resolve('session-a', cwd);
+    expect(recovered).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+    expect(recovered.id).not.toBe(first.id);
+    written.push(transcriptPath(cwd, recovered.id));
+    // The fresh id is stored, so its own (small) transcript resumes normally.
+    writeTranscript(cwd, recovered.id);
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: recovered.id, resume: true });
+  });
+
+  it('measures only what --resume re-sends: context before the last compaction does not count', () => {
+    const sessions = new AgentCliSessions(store);
+    const first = sessions.resolve('session-a', cwd);
+    const file = writeTranscript(cwd, first.id);
+    written.push(file);
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(11 * 1024 * 1024) } }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' }) + '\n');
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'after compaction' } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toEqual({ id: first.id, resume: true });
+    // A string that merely mentions the marker is escaped JSON, never a boundary.
+    appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: '"subtype":"compact_boundary"' + 'y'.repeat(11 * 1024 * 1024) } }) + '\n');
+    expect(sessions.resolve('session-a', cwd)).toMatchObject({ resume: false, fallback: 'TRANSCRIPT_TOO_LARGE' });
+  });
+
   it('recognises only Claude Code\'s own refusal to resume', () => {
     expect(resumeRejected('No conversation found with session ID: 123')).toBe(true);
     expect(resumeRejected('Error: Session ID 123 is already in use.')).toBe(false);
@@ -110,6 +143,48 @@ describe('AgentCliSessions', () => {
 });
 
 describe('agent decision turns over one CLI session', () => {
+  it('starts a fresh CLI session, reseeds history and tells the user when the transcript is too large to resume', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cli-turn-large-')), dir = join(root, 'a'), workspace = join(dir, 'workspace');
+    mkdirSync(workspace, { recursive: true }); writeFileSync(join(workspace, 'CLAUDE.md'), 'Identity');
+    const agent = { id: 'a', description: 'fixture', env: '', workspace, claude: { model: 'fixture', extraFlags: [] } } as AgentConfig;
+    const gateway = { gateway: { orchestration: true, headless: true }, agents: [agent] } as GatewayConfig;
+    const sessions = new SessionStore(root), history = HistoryDB.forAgent(root, 'a'), sid = randomUUID();
+    await sessions.ensureApiSession('a', 'chat', sid);
+    const observed: Array<RuntimeProfile['cliSession']> = [];
+    const runtime = await AgentOrchestrationRuntime.open(agent, gateway, dir, sessions, history, {
+      createAgentSession: async (_id, profile) => {
+        observed.push(profile.cliSession);
+        return Object.assign(new EventEmitter(), {
+          start: async () => {}, stop: async () => {},
+          sendMessage: function (this: EventEmitter) { this.emit('output', JSON.stringify({ type: 'result', result: 'Done.' })); },
+        }) as unknown as SessionProcess;
+      }, releaseAgentSession: async () => {},
+    });
+    const scope = { agentId: 'a', agentSessionId: sid, source: 'api' as const, accountId: 'owner', chatId: 'chat', threadKey: '', principalId: 'owner' };
+    const send = () => runtime.send({ scope, text: 'do the work' }, { execute: true, writeMemory: false }, { timeoutMs: 2000 });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await send();
+      const oversized = writeTranscript(workspace, observed[0]!.id);
+      appendFileSync(oversized, JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(11 * 1024 * 1024) } }) + '\n');
+      // /compact would send the same oversized body, so it is refused with the real reason.
+      await expect(runtime.compactSession(sid)).rejects.toMatchObject({ code: 'TRANSCRIPT_TOO_LARGE' });
+      await send();
+      // Never --resume: a fresh id means SessionProcess seeds the recent history instead.
+      expect(observed[1]).toMatchObject({ resume: false });
+      expect(observed[1]!.id).not.toBe(observed[0]!.id);
+      const events = runtime.store.all("SELECT payload_json FROM conversation_events WHERE type='session.transcript_unavailable'");
+      expect(events.map(row => JSON.parse(String(row.payload_json)).payload.reason)).toEqual(['TRANSCRIPT_TOO_LARGE']);
+      const notices = runtime.store.all("SELECT r.generated_text FROM assistant_responses r JOIN conversation_decisions d ON d.id=r.decision_id WHERE d.kind='notice'");
+      expect(notices.map(row => String(row.generated_text))).toEqual([expect.stringContaining('too large')]);
+    } finally {
+      warn.mockRestore();
+      for (const id of observed) { if (id) { try { unlinkSync(transcriptPath(workspace, id.id)); } catch { /* not written */ } } }
+      await runtime.close(); (history as never as {db:{close():void}}).db.close(); HistoryDB.evict(root, 'a');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('resumes the same CLI session on the next turn and records an explicit fallback when the transcript vanishes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cli-turn-')), dir = join(root, 'a'), workspace = join(dir, 'workspace');
     mkdirSync(workspace, { recursive: true }); writeFileSync(join(workspace, 'CLAUDE.md'), 'Identity');

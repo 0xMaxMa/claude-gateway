@@ -1,4 +1,3 @@
-import { existsSync, statSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { OrchestrationStore } from './store';
 import { transcriptPath } from '../config/claude-settings';
@@ -10,7 +9,36 @@ import { checkpointTranscript, rollbackUnansweredTranscript, TranscriptCheckpoin
 
 /** Why a decision turn could not continue the previous CLI session. Absent on the
  * first turn of a session, which is an ordinary cold start rather than a fallback. */
-export type CliSessionFallback = 'TRANSCRIPT_UNAVAILABLE' | 'WORKSPACE_CHANGED';
+export type CliSessionFallback = 'TRANSCRIPT_UNAVAILABLE' | 'WORKSPACE_CHANGED' | 'TRANSCRIPT_TOO_LARGE';
+
+/** provider.getpod.ai rejects request bodies over 10 MiB, misleadingly as
+ * "400 missing or invalid model field". A resumed turn re-sends the transcript since its
+ * last compaction plus the system prompt, tools and the new input, and Claude Code's
+ * auto-compact counts tokens, not bytes (one image is ~640 KB of base64 but few tokens).
+ * Stop resuming with margin for everything the request adds on top of the transcript. */
+export const MAX_RESUMABLE_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
+
+export type TranscriptState = 'missing' | 'present' | 'too_large';
+
+/** Classify a transcript for `--resume`. Only the bytes after the last compact_boundary
+ * count, because that is all the CLI re-sends; the marker cannot match inside a message,
+ * where JSON escapes its quotes. An empty file is as unresumable as a missing one. A probe
+ * error other than ENOENT throws. Self-contained so it also runs inside a container. */
+export function transcriptState(file: string, maxBytes: number): TranscriptState {
+  const fs = require('fs');
+  let size: number;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size === 0) return 'missing';
+    size = stat.size;
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT') return 'missing';
+    throw error;
+  }
+  if (size <= maxBytes) return 'present';
+  const boundary = (fs.readFileSync(file) as Buffer).lastIndexOf('"subtype":"compact_boundary"');
+  return boundary >= 0 && size - boundary <= maxBytes ? 'present' : 'too_large';
+}
 
 export interface CliSessionDecision {
   /** Session id handed to `--resume` or `--session-id`. */
@@ -53,8 +81,7 @@ export class AgentCliSessions {
       // A different working directory means a different project slug, so the stored id
       // names a transcript this process would not be resuming into.
       if (String(row.cwd) !== cwd) return start('WORKSPACE_CHANGED');
-      if (this.transcriptReadable(cwd, previous)) return { id: previous, resume: true };
-      return start('TRANSCRIPT_UNAVAILABLE');
+      return this.decide(hostTranscriptState(cwd, previous), previous, start, requireExisting);
     }
     return start();
   }
@@ -73,15 +100,13 @@ export class AgentCliSessions {
     if (row.cwd !== cwd) return start('WORKSPACE_CHANGED');
     const id = String(row.cli_session_id);
     const result = await containerNode(agent.container!, `
-      const fs=require('fs'),path=require('path');
+      const path=require('path');
       const root=process.env.CLAUDE_CONFIG_DIR||path.join(process.argv[2],'.claude');
       const file=path.join(root,'projects','-workspace',process.argv[1]+'.jsonl');
-      try { const s=fs.statSync(file);process.stdout.write(s.isFile()&&s.size>0?'present':'missing'); }
-      catch(e){if(e.code==='ENOENT')process.stdout.write('missing');else throw e;}
+      process.stdout.write((${transcriptState.toString()})(file,${MAX_RESUMABLE_TRANSCRIPT_BYTES}));
     `,[id,homedir()]);
-    if (result === 'present') return {id,resume:true};
-    if (result === 'missing') return start('TRANSCRIPT_UNAVAILABLE');
-    throw new OrchestrationError('CONTAINER_TRANSCRIPT_CHECK_FAILED');
+    if (result !== 'present' && result !== 'missing' && result !== 'too_large') throw new OrchestrationError('CONTAINER_TRANSCRIPT_CHECK_FAILED');
+    return this.decide(result, id, start, requireExisting);
   }
 
   /** A turn observed the CLI refusing the stored id; the next turn must start fresh. */
@@ -97,11 +122,28 @@ export class AgentCliSessions {
     return { id, resume: false, ...(fallback ? { fallback } : {}) };
   }
 
-  /** An empty file is as unresumable as a missing one and reads as a truncated transcript. */
-  private transcriptReadable(cwd: string, cliSessionId: string): boolean {
-    const file = transcriptPath(cwd, cliSessionId);
-    try { return existsSync(file) && statSync(file).size > 0; } catch { return false; }
+  private decide(state: TranscriptState, id: string, start: (fallback: CliSessionFallback) => CliSessionDecision, requireExisting: boolean): CliSessionDecision {
+    if (state === 'present') return { id, resume: true };
+    if (state === 'missing') return start('TRANSCRIPT_UNAVAILABLE');
+    // /compact would send the same oversized body; keep the mapping and say why.
+    if (requireExisting) throw new OrchestrationError('TRANSCRIPT_TOO_LARGE', TRANSCRIPT_TOO_LARGE_TO_COMPACT);
+    return start('TRANSCRIPT_TOO_LARGE');
   }
+}
+
+const TRANSCRIPT_TOO_LARGE_TO_COMPACT = 'The Claude Code context is too large to compact within the provider request size limit. Send a message to continue in a fresh session, or use /clear. Chat history was not changed.';
+
+/** Shown to the user when a turn could not resume because the transcript is too large. */
+export const TRANSCRIPT_TOO_LARGE_NOTICE = 'This conversation\'s working context grew too large for the provider (over its 10 MiB request limit, usually from many images), so it was reset to a fresh session. Recent messages were reloaded as text; earlier images and tool output are no longer in context. Your chat history is unchanged.';
+
+/** An unreadable host transcript is treated as missing, so the turn starts fresh. */
+function hostTranscriptState(cwd: string, cliSessionId: string): TranscriptState {
+  try { return transcriptState(transcriptPath(cwd, cliSessionId), MAX_RESUMABLE_TRANSCRIPT_BYTES); } catch { return 'missing'; }
+}
+
+/** Worker CLIs resume a pooled transcript; the same size limit applies to them. */
+export function workerTranscriptTooLarge(cwd: string, cliSessionId: string): boolean {
+  return hostTranscriptState(cwd, cliSessionId) === 'too_large';
 }
 
 /** The CLI prints this and exits non-zero when `--resume` names a transcript it cannot read. */

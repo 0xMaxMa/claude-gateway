@@ -56,7 +56,7 @@ import { resolveDreamingConfig } from '../agent/dreaming/config';
 import { validateContainer } from './container';
 import { sandboxedAgent, usesConversationSandbox } from '../apps/conversation-sandbox';
 import { ConversationIntake, INTAKE_OVERLAY, IntakeChoice } from './conversation-intake';
-import { AgentCliSessions, resumeRejected, containerTranscriptCheckpoint } from './agent-cli-session';
+import { AgentCliSessions, resumeRejected, containerTranscriptCheckpoint, TRANSCRIPT_TOO_LARGE_NOTICE } from './agent-cli-session';
 import { transcriptPath } from '../config/claude-settings';
 import { checkpointTranscript, rollbackUnansweredTranscript, TranscriptCheckpoint } from './transcript-checkpoint';
 import { interruptedFragmentContext, unansweredInputContext } from './unanswered-inputs';
@@ -1589,6 +1589,12 @@ export class AgentOrchestrationRuntime {
           console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn',
             event: 'Agent CLI session could not be resumed; reseeding history', agentId: this.agent.id,
             sessionId, cliSessionId: cliSession.id, reason: cliSession.fallback }));
+          // Unlike the other fallbacks this one drops context the user can see (images, tool
+          // output), so tell them rather than letting the agent appear to forget.
+          if (cliSession.fallback === 'TRANSCRIPT_TOO_LARGE') {
+            try { await this.publishNotice(sessionId, receipt.conversationId, TRANSCRIPT_TOO_LARGE_NOTICE, true); }
+            catch (error) { const code = (error as { code?: unknown } | null)?.code; console.warn('[orchestration] transcript reset notice not delivered', { sessionId, code: typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'ERROR' }); }
+          }
         }
       }
       ticket.profile.excludedHistoryOperationIds = this.store.all(`SELECT r.id FROM assistant_responses r

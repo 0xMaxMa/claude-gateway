@@ -47,3 +47,17 @@ test('the container checkpoint script actually executes and preserves real outpu
   expect(readFileSync(file,'utf8')).toContain('answer');
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+test('the container probe actually executes and refuses to resume an oversized transcript',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'container-too-large-')),store=new OrchestrationStore(':memory:','a');
+ (containerNode as jest.Mock).mockImplementation(async(_container,script,args)=>execFileSync(process.execPath,['-e',script,...args],{env:{...process.env,CLAUDE_CONFIG_DIR:root},encoding:'utf8'}));
+ try {
+  const sessions=new AgentCliSessions(store),first=await sessions.resolveContainer('s',agent);
+  const dir=join(root,'projects','-workspace');mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,first.id+'.jsonl'),'{"type":"user","message":{"content":"small"}}\n');
+  expect(await sessions.resolveContainer('s',agent)).toEqual({id:first.id,resume:true});
+  appendFileSync(join(dir,first.id+'.jsonl'),JSON.stringify({type:'user',message:{content:'x'.repeat(11*1024*1024)}})+'\n');
+  const next=await sessions.resolveContainer('s',agent);
+  expect(next).toMatchObject({resume:false,fallback:'TRANSCRIPT_TOO_LARGE'});
+  expect(next.id).not.toBe(first.id);
+ }finally{store.close();rmSync(root,{recursive:true,force:true});}
+});
