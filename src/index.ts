@@ -722,10 +722,16 @@ async function main(): Promise<void> {
     phase?: () => string | null,
   ): Promise<T> => {
     pendingShutdownSteps.set(label, phase);
+    const startedAt = Date.now();
+    let outcome = 'failed';
     try {
-      return await step();
+      const result = await step();
+      outcome = 'done';
+      return result;
     } finally {
       pendingShutdownSteps.delete(label);
+      // One line per settled step; the deadline names the ones that never settle.
+      console.log(`[gateway] Shutdown step ${outcome}: ${label} (${Date.now() - startedAt}ms)`);
     }
   };
   const shutdownTimeoutMs = resolveShutdownTimeoutMs(process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS);
