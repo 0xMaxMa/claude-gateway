@@ -9,7 +9,7 @@ import {
   requestExitCode,
   resolveShutdownTimeoutMs,
 } from '../../src/shutdown-signals';
-import { STOP_GRACE_MS } from '../../src/utils/stop-child';
+import { SESSION_STOP_GRACE_MS, STOP_GRACE_MS } from '../../src/utils/stop-child';
 
 describe('shutdown signal wiring (issue #405)', () => {
   // ── U-SD-405a: the defect itself ───────────────────────────────────────────
@@ -394,7 +394,9 @@ describe('resolveShutdownTimeoutMs (issue #700, T3)', () => {
     ['999', DEFAULT_SHUTDOWN_TIMEOUT_MS],
     ['9999', DEFAULT_SHUTDOWN_TIMEOUT_MS],
     ['1e5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
-    ['10000', 10_000],
+    ['10000', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['19999', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['20000', 20_000],
     [' 30000 ', 30_000],
     ['99999999999', 2 ** 31 - 1],
   ])('%p -> %p', (raw, expected) => {
@@ -403,6 +405,24 @@ describe('resolveShutdownTimeoutMs (issue #700, T3)', () => {
 
   it('never accepts a deadline that pre-empts the receivers\' SIGKILL escalation', () => {
     expect(MIN_SHUTDOWN_TIMEOUT_MS).toBeGreaterThan(STOP_GRACE_MS);
+  });
+
+  it('leaves a session CLI time to reach its own SIGKILL escalation before the deadline', () => {
+    expect(MIN_SHUTDOWN_TIMEOUT_MS).toBeGreaterThan(SESSION_STOP_GRACE_MS + STOP_GRACE_MS);
+    expect(MIN_SHUTDOWN_TIMEOUT_MS).toBe(20_000);
+  });
+
+  it.each(['6e4', '60000.0', '+60000', '', 'abc', '10000', '99999999999'])('warns when %p is not used as written', (raw) => {
+    const warn = jest.fn();
+    resolveShutdownTimeoutMs(raw, warn);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('GATEWAY_SHUTDOWN_TIMEOUT_MS');
+  });
+
+  it.each([undefined, '60000', ' 30000 '])('stays quiet for %p', (raw) => {
+    const warn = jest.fn();
+    resolveShutdownTimeoutMs(raw, warn);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('defaults below systemd TimeoutStopSec (90 s)', () => {

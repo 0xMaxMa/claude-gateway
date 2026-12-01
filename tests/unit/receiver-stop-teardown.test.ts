@@ -52,7 +52,7 @@ import { TelegramReceiver } from '../../src/telegram/receiver';
 import { DiscordReceiver } from '../../src/discord/receiver';
 import { AgentConfig } from '../../src/types';
 import { findOrphanedReceivers } from '../../src/utils/orphan-receivers';
-import { stopChildProcess } from '../../src/utils/stop-child';
+import { forceKillTracked, stopChildProcess } from '../../src/utils/stop-child';
 import type { ChildProcess } from 'child_process';
 
 const LOG_DIR = '/tmp/claude-gateway-test-logs';
@@ -308,5 +308,47 @@ describe.each(CHANNELS)('%s.kill() for the shutdown deadline (issue #700)', (_na
     receiver.kill();
     jest.advanceTimersByTime(60_000);
     expect(lastProcess).toBeNull();
+  });
+});
+
+// ── issue #700: reachable by the deadline from spawn time, with no runner ───
+describe.each(CHANNELS)('%s is registered for the shutdown deadline at start()', (_name, make) => {
+  beforeEach(() => {
+    lastProcess = null;
+  });
+
+  it('a started receiver no runner map knows about is SIGKILLed by forceKillTracked()', async () => {
+    // A runner hot-added while start() is still running is not in agentRunners
+    // yet, but its receiver child is already alive.
+    const receiver = make();
+    receiver.start();
+    const child = lastProcess!;
+    child.exitsOnTerm = false;
+
+    forceKillTracked();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    await awaitStop(receiver);
+  });
+
+  it('a detached receiver stays reachable until its own stop() settles, then drops out', async () => {
+    jest.useFakeTimers();
+    try {
+      const receiver = make();
+      receiver.start();
+      const child = lastProcess!;
+      child.exitsOnTerm = false;
+
+      const stopped = awaitStop(receiver);
+      forceKillTracked();
+      expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+      await jest.advanceTimersByTimeAsync(0);
+      await stopped;
+
+      child.kill.mockClear();
+      forceKillTracked();
+      expect(child.kill).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

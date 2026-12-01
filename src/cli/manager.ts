@@ -161,6 +161,21 @@ export function readLocalGateway(deps: Pick<DetectDeps, 'pidfilePath' | 'isAlive
   return { pid, port: port > 0 && port < 65536 ? port : undefined };
 }
 
+/**
+ * Remove the pidfile only when it records `pid`. Shutdown can run before this
+ * process wrote its own (a signal during boot), and there is no single-instance
+ * guard, so the file may belong to another live gateway.
+ */
+export function removeOwnPidfile(pidfilePath = defaultPidfilePath(), pid = process.pid): boolean {
+  if (readLocalGateway({ pidfilePath })?.pid !== pid) return false;
+  try {
+    fs.unlinkSync(pidfilePath);
+  } catch {
+    /* already gone — fine */
+  }
+  return true;
+}
+
 /** True when a gateway process is alive on this host. See readLocalGateway(). */
 export function localGatewayIsLive(deps: Pick<DetectDeps, 'pidfilePath' | 'isAlive' | 'readPidfile'> = {}): boolean {
   return readLocalGateway(deps) !== null;

@@ -31,7 +31,7 @@ Website checks validate JSON syntax only; they do not compare fields or types ag
 | --- | --- |
 | `gateway.bind` / `GATEWAY_BIND` | Listening interface; environment override takes precedence |
 | `PORT` | Listening port, default `10850` |
-| `GATEWAY_SHUTDOWN_TIMEOUT_MS` | Graceful-shutdown deadline, default `60000`, minimum `10000`; see [Operations](../guide/operations.md#run-as-a-service) |
+| `GATEWAY_SHUTDOWN_TIMEOUT_MS` | Graceful-shutdown deadline, default `60000`, minimum `20000`; see [Operations](../guide/operations.md#run-as-a-service) |
 | `gateway.publicUrl` | Externally reachable origin for share links, image references, and `/cli` |
 | `gateway.api.keys` | API credentials and agent/write/admin scope |
 | `gateway.models` | Fallback model catalog |

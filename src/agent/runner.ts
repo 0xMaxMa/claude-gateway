@@ -4313,8 +4313,8 @@ export class AgentRunner extends EventEmitter {
     if(telegramChanged||discordChanged){
       this.receiverReload=this.receiverReload.then(async()=>{
         if(this.stopping)return;
-        if(telegramChanged){const old=this.receiver;this.receiver=null;await this.retireReceiver(old);if(!this.stopping)this.startTelegramReceiver();}
-        if(discordChanged){const old=this.discordReceiver;this.discordReceiver=null;await this.retireReceiver(old);if(!this.stopping)this.startDiscordReceiver();}
+        if(telegramChanged){const old=this.receiver;this.receiver=null;await old?.stop();if(!this.stopping)this.startTelegramReceiver();}
+        if(discordChanged){const old=this.discordReceiver;this.discordReceiver=null;await old?.stop();if(!this.stopping)this.startDiscordReceiver();}
       }).catch(error=>this.logger.error('Channel configuration refresh failed',{error:String(error)}));
     }
     if(changed('line')){this.stopLineReply();this.startLineReply();}
@@ -4711,7 +4711,7 @@ export class AgentRunner extends EventEmitter {
     // Hot-remove is a config-change response, not a shutdown: detach immediately
     // and let teardown finish in the background rather than blocking the caller
     // for the SIGKILL grace period. stop() never rejects.
-    void this.retireReceiver(this.receiver);
+    void this.receiver.stop();
     this.receiver = null;
     this.logger.info('TelegramReceiver stopped', { agentId: this.agentConfig.id });
   }
@@ -4735,7 +4735,7 @@ export class AgentRunner extends EventEmitter {
     // Hot-remove is a config-change response, not a shutdown: detach immediately
     // and let teardown finish in the background rather than blocking the caller
     // for the SIGKILL grace period. stop() never rejects.
-    void this.retireReceiver(this.discordReceiver);
+    void this.discordReceiver.stop();
     this.discordReceiver = null;
     this.logger.info('DiscordReceiver stopped', { agentId: this.agentConfig.id });
   }
@@ -4749,24 +4749,6 @@ export class AgentRunner extends EventEmitter {
    */
   stopPhase: string | null = null;
 
-  /** Receivers detached from this runner whose stop() has not settled yet. */
-  private readonly retiringReceivers = new Set<TelegramReceiver | DiscordReceiver>();
-
-  /**
-   * Stop a receiver the caller has already detached, keeping it reachable by
-   * forceKillReceivers() until its own SIGKILL escalation has run. stop() never rejects.
-   */
-  private retireReceiver(receiver: TelegramReceiver | DiscordReceiver | null | undefined): Promise<void> {
-    if (!receiver) return Promise.resolve();
-    this.retiringReceivers.add(receiver);
-    return receiver.stop().finally(() => this.retiringReceivers.delete(receiver));
-  }
-
-  /** Shutdown-deadline escape hatch: SIGKILL live receiver children now, detached ones included. */
-  forceKillReceivers(): void {
-    for (const receiver of [this.receiver, this.discordReceiver, ...this.retiringReceivers]) receiver?.kill();
-  }
-
   async stop(preserveConfigurationWatchers = false): Promise<void> {
     this.stopping = true;
     if(!preserveConfigurationWatchers)for(const handler of this.shutdownHandlers.splice(0))handler();
@@ -4775,7 +4757,13 @@ export class AgentRunner extends EventEmitter {
       this.stopPhase = 'orchestrationStarting';
       const orchestration = await this.orchestrationStarting.catch(() => undefined);
       this.stopPhase = 'orchestration.close';
-      await orchestration?.close();
+      // A throw here must not skip the receiver and session teardown below:
+      // the gateway would then exit with their children still running.
+      try {
+        await orchestration?.close();
+      } catch (error) {
+        this.logger.error('Orchestration close failed during stop', { error: String(error) });
+      }
       this.orchestration = undefined;
       this.orchestrationStarting = undefined;
     }

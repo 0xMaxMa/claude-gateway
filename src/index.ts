@@ -46,14 +46,15 @@ import { ConfigWatcher, ConfigChange } from './config/watcher';
 import { AgentConfig, GatewayConfig, LogsConfig } from './types';
 import { AppsRegistry } from './apps/registry';
 import { sweepOrphanedReceivers } from './utils/orphan-receivers';
-import { MIN_SHUTDOWN_TIMEOUT_MS, createShutdownSteps, registerShutdownSignals, resolveShutdownTimeoutMs } from './shutdown-signals';
+import { createShutdownSteps, registerShutdownSignals, resolveShutdownTimeoutMs } from './shutdown-signals';
+import { forceKillTracked } from './utils/stop-child';
 import { RegistryClient } from './apps/registry-client';
 import { AppInstaller } from './apps/installer';
 import { AgentManager, applyDeclaredMemoryModes } from './apps/agent-manager';
 import { SocketServer, parseTimeoutMs } from './apps/socket-server';
 import { parseAppYaml, AppYamlService, AppYamlScript } from './apps/compose-generator';
 import { claimSupervisorEnv, classifyInvocation, resolveInvocationSignals } from './cli/command-names';
-import { defaultPidfilePath, readLocalGateway } from './cli/manager';
+import { defaultPidfilePath, removeOwnPidfile } from './cli/manager';
 import { captureRuntimeProvenance, writeRuntimeProvenance } from './safemode/provenance';
 import { expandHome as expandTilde } from './utils/paths';
 
@@ -89,20 +90,6 @@ const PORT = parseInt((process.env.PORT ?? '10850'), 10);
 
 // Pidfile lets the CLI detect a foreground gateway (see src/cli/manager.ts).
 const PIDFILE_PATH = defaultPidfilePath();
-
-/**
- * Remove the pidfile only when it records this process. Shutdown can run before
- * this process wrote its own (a signal during boot), and there is no
- * single-instance guard, so the file may belong to another live gateway.
- */
-function removeOwnPidfile(): void {
-  if (readLocalGateway({ pidfilePath: PIDFILE_PATH })?.pid !== process.pid) return;
-  try {
-    fs.unlinkSync(PIDFILE_PATH);
-  } catch {
-    /* already gone — fine */
-  }
-}
 
 // ─── Startup summary table ────────────────────────────────────────────────────
 interface StartupResult {
@@ -728,14 +715,7 @@ async function main(): Promise<void> {
   let fullShutdown: ((signal: string) => Promise<void>) | null = null;
   const shutdownSteps = createShutdownSteps();
   const shutdownStep = shutdownSteps.run;
-  const rawShutdownTimeout = process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS;
-  const shutdownTimeoutMs = resolveShutdownTimeoutMs(rawShutdownTimeout);
-  if (rawShutdownTimeout !== undefined && Number(rawShutdownTimeout.trim()) !== shutdownTimeoutMs) {
-    console.warn(
-      `[gateway] GATEWAY_SHUTDOWN_TIMEOUT_MS=${JSON.stringify(rawShutdownTimeout)} is not an integer ` +
-        `>= ${MIN_SHUTDOWN_TIMEOUT_MS} ms (or exceeds the timer maximum); using ${shutdownTimeoutMs} ms.`,
-    );
-  }
+  const shutdownTimeoutMs = resolveShutdownTimeoutMs(process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS, (message) => console.warn(message));
   const bootShutdown = async (signal: string): Promise<void> => {
     if (fullShutdown) return fullShutdown(signal);
     console.log(`[gateway] Received ${signal} during startup, shutting down...`);
@@ -744,6 +724,7 @@ async function main(): Promise<void> {
       ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
       shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
     ]);
+    removeOwnPidfile(PIDFILE_PATH);
     console.log('[gateway] Startup shutdown complete.');
   };
   registeredShutdown = registerShutdownSignals({
@@ -756,16 +737,11 @@ async function main(): Promise<void> {
         `[gateway] Shutdown did not finish within ${shutdownTimeoutMs}ms; forcing exit. ` +
           `Shutdown step timed out: ${steps.join(', ') || '(none tracked)'}`,
       );
-      // Read the runner map now, not at signal time: a receiver respawned after
-      // the signal must die too, or it outlives the forced exit as an orphan.
-      for (const runner of agentRunners.values()) {
-        try {
-          runner.forceKillReceivers();
-        } catch (err) {
-          console.error('[gateway] Force-kill of receivers failed:', err);
-        }
-      }
-      removeOwnPidfile();
+      // Every receiver, session and task-worker child registers itself at spawn
+      // time, so this reaches runners still starting or already detached too.
+      const killed = forceKillTracked((err) => console.error('[gateway] Force-kill failed:', err));
+      console.error(`[gateway] Force-killed ${killed} child process owner(s) still registered.`);
+      removeOwnPidfile(PIDFILE_PATH);
     },
   });
 
@@ -1164,7 +1140,7 @@ async function main(): Promise<void> {
     ]);
 
     // Remove the pidfile so the CLI does not treat a stale pid as a live gateway.
-    removeOwnPidfile();
+    removeOwnPidfile(PIDFILE_PATH);
 
     console.log('[gateway] Shutdown complete.');
   };

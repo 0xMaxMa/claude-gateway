@@ -2,7 +2,7 @@ import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
 import { AgentConfig } from '../types';
 import { createLogger } from '../logger';
-import { stopChildProcess, STOP_GRACE_MS } from '../utils/stop-child';
+import { stopChildProcess, STOP_GRACE_MS, trackForceKill } from '../utils/stop-child';
 
 const AUTO_RESTART_DELAY_MS = 5_000;
 const MAX_RESTARTS = 3;
@@ -16,6 +16,8 @@ export class TelegramReceiver {
   private restartCount = 0;
   private slowPhaseAnnounced = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Set from start() until stop() settles, so the shutdown deadline can reach this child (#700). */
+  private untrackForceKill: (() => void) | null = null;
   private readonly logger: ReturnType<typeof createLogger>;
 
   constructor(
@@ -31,6 +33,7 @@ export class TelegramReceiver {
     this.stopping = false;
     this.restartCount = 0;
     this.slowPhaseAnnounced = false;
+    this.untrackForceKill ??= trackForceKill(() => this.kill());
     this.spawnProcess();
   }
 
@@ -104,6 +107,9 @@ export class TelegramReceiver {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    // Stays reachable by the shutdown deadline until the child has really exited.
+    const untrack = this.untrackForceKill;
+    this.untrackForceKill = null;
 
     return stopChildProcess(this.process, {
       onEscalate: (pid) =>
@@ -111,7 +117,7 @@ export class TelegramReceiver {
           `TelegramReceiver did not exit within ${STOP_GRACE_MS}ms of SIGTERM; sending SIGKILL`,
           { pid },
         ),
-    });
+    }).finally(() => untrack?.());
   }
 
   /**

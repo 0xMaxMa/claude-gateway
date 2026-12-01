@@ -17,7 +17,7 @@
  *      graceful path exists to avoid.
  */
 
-import { STOP_GRACE_MS } from './utils/stop-child';
+import { SESSION_STOP_GRACE_MS, STOP_GRACE_MS } from './utils/stop-child';
 
 /**
  * Every signal that means "wind down cleanly".
@@ -55,11 +55,13 @@ export function requestExitCode(code: number): void {
 /** Default shutdown deadline: below systemd's 90 s `TimeoutStopSec`, above the 5 s receiver grace. */
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 60_000;
 /**
- * Floor for a configured deadline. Must exceed the receivers' SIGTERM grace:
- * a receiver detached by a hot reload is only SIGKILLed by its own stop()
- * escalation, which a shorter deadline would pre-empt and orphan.
+ * Floor for a configured deadline: room for every child to reach its own
+ * SIGKILL escalation before the deadline force-kills it. A session CLI is
+ * SIGKILLed SESSION_STOP_GRACE_MS after its SIGTERM, which runner.stop() only
+ * sends after orchestration and the callback server close; a receiver
+ * detached by a hot reload needs STOP_GRACE_MS. 20 s with today's values.
  */
-export const MIN_SHUTDOWN_TIMEOUT_MS = 2 * STOP_GRACE_MS;
+export const MIN_SHUTDOWN_TIMEOUT_MS = SESSION_STOP_GRACE_MS + 2 * STOP_GRACE_MS;
 /** Largest delay `setTimeout` honours; anything above it fires after ~1 ms. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -67,14 +69,21 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
  * Parse `GATEWAY_SHUTDOWN_TIMEOUT_MS`. Must never yield a delay that fires
  * early: `Number('')` is 0 and an over-max delay overflows to ~1 ms, either of
  * which would kill every graceful shutdown. Anything that is not a plain
- * integer >= MIN_SHUTDOWN_TIMEOUT_MS falls back to the default; huge values are clamped.
+ * integer >= MIN_SHUTDOWN_TIMEOUT_MS falls back to the default; huge values are
+ * clamped. `warn` hears about every value that is not used as written.
  */
-export function resolveShutdownTimeoutMs(raw: string | undefined): number {
-  const value = raw?.trim() ?? '';
-  if (!/^\d+$/.test(value)) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
-  const ms = Number(value);
-  if (ms < MIN_SHUTDOWN_TIMEOUT_MS) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
-  return Math.min(ms, MAX_TIMER_DELAY_MS);
+export function resolveShutdownTimeoutMs(raw: string | undefined, warn?: (message: string) => void): number {
+  if (raw === undefined) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  const value = raw.trim();
+  const ms = /^\d+$/.test(value) ? Number(value) : NaN;
+  const resolved = !(ms >= MIN_SHUTDOWN_TIMEOUT_MS) ? DEFAULT_SHUTDOWN_TIMEOUT_MS : Math.min(ms, MAX_TIMER_DELAY_MS);
+  if (resolved !== ms) {
+    warn?.(
+      `[gateway] GATEWAY_SHUTDOWN_TIMEOUT_MS=${JSON.stringify(raw)} is not an integer ` +
+        `>= ${MIN_SHUTDOWN_TIMEOUT_MS} ms (or exceeds the timer maximum); using ${resolved} ms.`,
+    );
+  }
+  return resolved;
 }
 
 /**
