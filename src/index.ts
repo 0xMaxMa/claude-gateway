@@ -46,14 +46,14 @@ import { ConfigWatcher, ConfigChange } from './config/watcher';
 import { AgentConfig, GatewayConfig, LogsConfig } from './types';
 import { AppsRegistry } from './apps/registry';
 import { sweepOrphanedReceivers } from './utils/orphan-receivers';
-import { registerShutdownSignals, resolveShutdownTimeoutMs } from './shutdown-signals';
+import { MIN_SHUTDOWN_TIMEOUT_MS, createShutdownSteps, registerShutdownSignals, resolveShutdownTimeoutMs } from './shutdown-signals';
 import { RegistryClient } from './apps/registry-client';
 import { AppInstaller } from './apps/installer';
 import { AgentManager, applyDeclaredMemoryModes } from './apps/agent-manager';
 import { SocketServer, parseTimeoutMs } from './apps/socket-server';
 import { parseAppYaml, AppYamlService, AppYamlScript } from './apps/compose-generator';
 import { claimSupervisorEnv, classifyInvocation, resolveInvocationSignals } from './cli/command-names';
-import { defaultPidfilePath } from './cli/manager';
+import { defaultPidfilePath, readLocalGateway } from './cli/manager';
 import { captureRuntimeProvenance, writeRuntimeProvenance } from './safemode/provenance';
 import { expandHome as expandTilde } from './utils/paths';
 
@@ -89,6 +89,20 @@ const PORT = parseInt((process.env.PORT ?? '10850'), 10);
 
 // Pidfile lets the CLI detect a foreground gateway (see src/cli/manager.ts).
 const PIDFILE_PATH = defaultPidfilePath();
+
+/**
+ * Remove the pidfile only when it records this process. Shutdown can run before
+ * this process wrote its own (a signal during boot), and there is no
+ * single-instance guard, so the file may belong to another live gateway.
+ */
+function removeOwnPidfile(): void {
+  if (readLocalGateway({ pidfilePath: PIDFILE_PATH })?.pid !== process.pid) return;
+  try {
+    fs.unlinkSync(PIDFILE_PATH);
+  } catch {
+    /* already gone — fine */
+  }
+}
 
 // ─── Startup summary table ────────────────────────────────────────────────────
 interface StartupResult {
@@ -712,34 +726,21 @@ async function main(): Promise<void> {
   // handler delegates to it once available and otherwise does the subset that
   // matters this early: stopping the runners, which are what own receivers.
   let fullShutdown: ((signal: string) => Promise<void>) | null = null;
-  // Shutdown steps still pending, so the deadline can name the one that hung —
-  // the incident in issue #700 left no log of which step never settled.
-  // Value: optional probe for where inside the step it is stuck.
-  const pendingShutdownSteps = new Map<string, (() => string | null) | undefined>();
-  const shutdownStep = async <T>(
-    label: string,
-    step: () => T | Promise<T>,
-    phase?: () => string | null,
-  ): Promise<T> => {
-    pendingShutdownSteps.set(label, phase);
-    const startedAt = Date.now();
-    let outcome = 'failed';
-    try {
-      const result = await step();
-      outcome = 'done';
-      return result;
-    } finally {
-      pendingShutdownSteps.delete(label);
-      // One line per settled step; the deadline names the ones that never settle.
-      console.log(`[gateway] Shutdown step ${outcome}: ${label} (${Date.now() - startedAt}ms)`);
-    }
-  };
-  const shutdownTimeoutMs = resolveShutdownTimeoutMs(process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS);
+  const shutdownSteps = createShutdownSteps();
+  const shutdownStep = shutdownSteps.run;
+  const rawShutdownTimeout = process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS;
+  const shutdownTimeoutMs = resolveShutdownTimeoutMs(rawShutdownTimeout);
+  if (rawShutdownTimeout !== undefined && rawShutdownTimeout.trim() !== String(shutdownTimeoutMs)) {
+    console.warn(
+      `[gateway] GATEWAY_SHUTDOWN_TIMEOUT_MS=${JSON.stringify(rawShutdownTimeout)} is not an integer ` +
+        `>= ${MIN_SHUTDOWN_TIMEOUT_MS} ms (or exceeds the timer maximum); using ${shutdownTimeoutMs} ms.`,
+    );
+  }
   const bootShutdown = async (signal: string): Promise<void> => {
     if (fullShutdown) return fullShutdown(signal);
     console.log(`[gateway] Received ${signal} during startup, shutting down...`);
-    for (const scheduler of schedulers) scheduler.stop();
-    await Promise.allSettled([
+    for (const scheduler of schedulers) await shutdownStep('scheduler.stop', () => scheduler.stop());
+    await Promise.all([
       ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
       shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
     ]);
@@ -750,10 +751,7 @@ async function main(): Promise<void> {
     onBegin: () => { isShuttingDown = true; },
     timeoutMs: shutdownTimeoutMs,
     onTimeout: () => {
-      const steps = [...pendingShutdownSteps].map(([label, phase]) => {
-        const at = phase?.();
-        return at ? `${label} (at ${at})` : label;
-      });
+      const steps = shutdownSteps.pending();
       console.error(
         `[gateway] Shutdown did not finish within ${shutdownTimeoutMs}ms; forcing exit. ` +
           `Shutdown step timed out: ${steps.join(', ') || '(none tracked)'}`,
@@ -767,11 +765,7 @@ async function main(): Promise<void> {
           console.error('[gateway] Force-kill of receivers failed:', err);
         }
       }
-      try {
-        fs.unlinkSync(PIDFILE_PATH);
-      } catch {
-        /* already gone — fine */
-      }
+      removeOwnPidfile();
     },
   });
 
@@ -1141,33 +1135,23 @@ async function main(): Promise<void> {
   const runShutdown = async (signal: string) => {
     console.log(`[gateway] Received ${signal}, shutting down...`);
 
-    for (const scheduler of schedulers) {
-      scheduler.stop();
-    }
-
-    // A throw from either of these used to reject runShutdown before any
-    // runner stopped, so exit(1) left every receiver child running (#700).
-    try {
-      cronManager.stop();
-    } catch (err) {
-      console.error('[gateway] Shutdown step failed: cronManager.stop', err);
-    }
-    configWatcher.stop();
+    // Every step goes through shutdownStep, which never rejects: an unguarded
+    // throw here used to reject runShutdown before any runner stopped, so
+    // exit(1) left every receiver child running (#700).
+    for (const scheduler of schedulers) await shutdownStep('scheduler.stop', () => scheduler.stop());
+    await shutdownStep('cronManager.stop', () => cronManager.stop());
+    await shutdownStep('configWatcher.stop', () => configWatcher.stop());
     clearInterval(removalTimer);
-    try {
-      await shutdownStep('agentLifecycle.close', () => agentLifecycle.close());
-    } catch (err) {
-      console.error('[gateway] Shutdown step failed: agentLifecycle.close', err);
-    }
-    cancelBackupCleanup();
-    socketServer.stopAll();
+    await shutdownStep('agentLifecycle.close', () => agentLifecycle.close());
+    await shutdownStep('cancelBackupCleanup', () => cancelBackupCleanup());
+    await shutdownStep('socketServer.stopAll', () => socketServer.stopAll());
 
     // Every teardown below must run even if an earlier one throws. Previously a
     // rejection here propagated and the process hung with its children still
     // parented — recoverable. Now that a failed shutdown exits the process, an
     // unguarded throw would *guarantee* the remaining receivers reparent to
     // init: precisely the bug this file is fixing (issue #405).
-    const settled = await Promise.allSettled([
+    await Promise.all([
       shutdownStep('router.stop', () => router.stop()),
       shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
       // Runners stop concurrently, not serially. Teardown is now awaited, and
@@ -1179,18 +1163,8 @@ async function main(): Promise<void> {
       ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
     ]);
 
-    for (const result of settled) {
-      if (result.status === 'rejected') {
-        console.error('[gateway] Shutdown step failed:', result.reason);
-      }
-    }
-
     // Remove the pidfile so the CLI does not treat a stale pid as a live gateway.
-    try {
-      fs.unlinkSync(PIDFILE_PATH);
-    } catch {
-      /* already gone — fine */
-    }
+    removeOwnPidfile();
 
     console.log('[gateway] Shutdown complete.');
   };

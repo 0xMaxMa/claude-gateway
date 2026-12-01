@@ -17,6 +17,8 @@
  *      graceful path exists to avoid.
  */
 
+import { STOP_GRACE_MS } from './utils/stop-child';
+
 /**
  * Every signal that means "wind down cleanly".
  *
@@ -52,7 +54,12 @@ export function requestExitCode(code: number): void {
 
 /** Default shutdown deadline: below systemd's 90 s `TimeoutStopSec`, above the 5 s receiver grace. */
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 60_000;
-const MIN_SHUTDOWN_TIMEOUT_MS = 1_000;
+/**
+ * Floor for a configured deadline. Must exceed the receivers' SIGTERM grace:
+ * a receiver detached by a hot reload is only SIGKILLed by its own stop()
+ * escalation, which a shorter deadline would pre-empt and orphan.
+ */
+export const MIN_SHUTDOWN_TIMEOUT_MS = 2 * STOP_GRACE_MS;
 /** Largest delay `setTimeout` honours; anything above it fires after ~1 ms. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -60,7 +67,7 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
  * Parse `GATEWAY_SHUTDOWN_TIMEOUT_MS`. Must never yield a delay that fires
  * early: `Number('')` is 0 and an over-max delay overflows to ~1 ms, either of
  * which would kill every graceful shutdown. Anything that is not a plain
- * integer >= 1000 falls back to the default; huge values are clamped.
+ * integer >= MIN_SHUTDOWN_TIMEOUT_MS falls back to the default; huge values are clamped.
  */
 export function resolveShutdownTimeoutMs(raw: string | undefined): number {
   const value = raw?.trim() ?? '';
@@ -68,6 +75,38 @@ export function resolveShutdownTimeoutMs(raw: string | undefined): number {
   const ms = Number(value);
   if (ms < MIN_SHUTDOWN_TIMEOUT_MS) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
   return Math.min(ms, MAX_TIMER_DELAY_MS);
+}
+
+/**
+ * Runs named shutdown steps and remembers which are still pending, so a
+ * deadline can name the step that hung (issue #700). `run` never rejects — it
+ * logs the step's outcome — so one failing step cannot skip the ones after it
+ * and turn into an exit that orphans receiver children.
+ */
+export function createShutdownSteps(log: Pick<Console, 'log' | 'error'> = console) {
+  // Value: optional probe for where inside the step it is stuck.
+  const pending = new Map<string, (() => string | null) | undefined>();
+  return {
+    async run(label: string, step: () => unknown, phase?: () => string | null): Promise<void> {
+      pending.set(label, phase);
+      const startedAt = Date.now();
+      try {
+        await step();
+        log.log(`[gateway] Shutdown step done: ${label} (${Date.now() - startedAt}ms)`);
+      } catch (err) {
+        log.error(`[gateway] Shutdown step failed: ${label} (${Date.now() - startedAt}ms)`, err);
+      } finally {
+        pending.delete(label);
+      }
+    },
+    /** Labels of unsettled steps, each with its current phase when known. */
+    pending(): string[] {
+      return [...pending].map(([label, phase]) => {
+        const at = phase?.();
+        return at ? `${label} (at ${at})` : label;
+      });
+    },
+  };
 }
 
 export interface ShutdownSignalOptions {
@@ -136,8 +175,9 @@ export function registerShutdownSignals(
       }
       exit(exitCode !== 0 ? exitCode : 1);
     }, timeoutMs);
-    // Never the reason the process stays alive after a clean teardown.
-    deadline.unref?.();
+    // Deliberately not unref'd: a teardown stuck on a promise with no live
+    // handle would otherwise let Node exit 0 on its own, skipping onTimeout and
+    // dropping a requested exit code. A clean teardown clears it in finally.
     inFlight = opts.run(signal).finally(() => clearTimeout(deadline));
     return inFlight;
   };

@@ -2,11 +2,14 @@ import { EventEmitter } from 'events';
 import {
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
   EX_TEMPFAIL,
+  MIN_SHUTDOWN_TIMEOUT_MS,
+  createShutdownSteps,
   SHUTDOWN_SIGNALS,
   registerShutdownSignals,
   requestExitCode,
   resolveShutdownTimeoutMs,
 } from '../../src/shutdown-signals';
+import { STOP_GRACE_MS } from '../../src/utils/stop-child';
 
 describe('shutdown signal wiring (issue #405)', () => {
   // ── U-SD-405a: the defect itself ───────────────────────────────────────────
@@ -348,6 +351,26 @@ describe('shutdown deadline (issue #700)', () => {
     expect(exits).toEqual([1]);
   });
 
+  it('the pending deadline keeps the loop alive, so a handle-less hang cannot exit 0 early', () => {
+    const target = new EventEmitter();
+    const real = global.setTimeout;
+    const timers: NodeJS.Timeout[] = [];
+    const spy = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      const t = real(fn, ms);
+      timers.push(t);
+      return t;
+    }) as typeof setTimeout);
+    try {
+      registerShutdownSignals({ run: never, exit: () => {}, target, timeoutMs: 5_000 });
+      target.emit('SIGTERM');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(timers).toHaveLength(1);
+    expect(timers[0].hasRef()).toBe(true);
+    clearTimeout(timers[0]);
+  });
+
   it('the shutdown returned to crash handlers is bounded too', async () => {
     const target = new EventEmitter();
     const exits: number[] = [];
@@ -369,16 +392,60 @@ describe('resolveShutdownTimeoutMs (issue #700, T3)', () => {
     ['-5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
     ['1.5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
     ['999', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['9999', DEFAULT_SHUTDOWN_TIMEOUT_MS],
     ['1e5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
-    ['1000', 1_000],
+    ['10000', 10_000],
     [' 30000 ', 30_000],
     ['99999999999', 2 ** 31 - 1],
   ])('%p -> %p', (raw, expected) => {
     expect(resolveShutdownTimeoutMs(raw)).toBe(expected);
   });
 
+  it('never accepts a deadline that pre-empts the receivers\' SIGKILL escalation', () => {
+    expect(MIN_SHUTDOWN_TIMEOUT_MS).toBeGreaterThan(STOP_GRACE_MS);
+  });
+
   it('defaults below systemd TimeoutStopSec (90 s)', () => {
     expect(DEFAULT_SHUTDOWN_TIMEOUT_MS).toBe(60_000);
     expect(DEFAULT_SHUTDOWN_TIMEOUT_MS).toBeLessThan(90_000);
+  });
+});
+
+describe('createShutdownSteps (issue #700)', () => {
+  const quietLog = () => ({ log: jest.fn(), error: jest.fn() });
+
+  it('a step that throws synchronously is logged, does not reject, and later steps still run', async () => {
+    const log = quietLog();
+    const steps = createShutdownSteps(log);
+    const ran: string[] = [];
+
+    await steps.run('configWatcher.stop', () => { throw new Error('watcher boom'); });
+    await steps.run('runner[a].stop', () => { ran.push('runner'); });
+
+    expect(ran).toEqual(['runner']);
+    expect(log.error).toHaveBeenCalledWith(
+      expect.stringContaining('Shutdown step failed: configWatcher.stop'),
+      expect.objectContaining({ message: 'watcher boom' }),
+    );
+    expect(steps.pending()).toEqual([]);
+  });
+
+  it('a rejecting async step does not reject either', async () => {
+    const steps = createShutdownSteps(quietLog());
+    await expect(steps.run('router.stop', async () => { throw new Error('nope'); })).resolves.toBeUndefined();
+  });
+
+  it('names an unsettled step with its current phase until it settles', async () => {
+    const steps = createShutdownSteps(quietLog());
+    let release!: () => void;
+    let phase: string | null = 'orchestration.close';
+    const running = steps.run('runner[a].stop', () => new Promise<void>((r) => { release = r; }), () => phase);
+
+    expect(steps.pending()).toEqual(['runner[a].stop (at orchestration.close)']);
+    phase = null;
+    expect(steps.pending()).toEqual(['runner[a].stop']);
+    release();
+    await running;
+    expect(steps.pending()).toEqual([]);
   });
 });
