@@ -9,6 +9,7 @@ import type { InputImage } from './input-image';
 import { prepareContainerProfile, stopContainerProfile, CONTAINER_SUPERVISOR, containerNode, assertContainerBinding } from '../orchestration/container';
 import { isSandboxContainerName, sandboxPool, usesConversationSandbox, type SandboxLease } from '../apps/conversation-sandbox';
 import { spawn, ChildProcess } from 'child_process';
+import { killChildNow, SESSION_STOP_GRACE_MS, trackForceKill } from '../utils/stop-child';
 import { createHash, randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
@@ -245,6 +246,8 @@ export class SessionProcess extends EventEmitter {
   private spawnEpoch = 0;
   // Bumped by every start(): a stop() still awaiting after one ran no longer owns the session's live state.
   private starts = 0;
+  /** Registered at the first spawn so the shutdown deadline can reach this child (#700). */
+  private untrackForceKill: (() => void) | null = null;
   managedGroupStopped = false;
   get processId(): number | undefined { return this.isRunning() ? this.process?.pid : undefined; }
   get managedProcessId(): number | undefined { return this.managedProcessGroup; }
@@ -1497,6 +1500,7 @@ export class SessionProcess extends EventEmitter {
     }
 
     this.process = proc;
+    this.untrackForceKill ??= trackForceKill(() => this.forceKill());
     const startsAtSpawn = this.starts;
     proc.once('exit', releaseCapacity);
     const lease = held.lease;
@@ -2333,6 +2337,20 @@ export class SessionProcess extends EventEmitter {
   private toolCapture?: RequestToolCapture;
   async flushToolSchemas(expectedIds?: string[]): Promise<RequestToolSchemas[]> { return this.toolCapture?.flush(expectedIds) ?? []; }
 
+  /**
+   * Shutdown-deadline escape hatch (#700): SIGKILL the live child and its process
+   * group now and delete the files that hold its secrets. Synchronous because
+   * the gateway exits right after; a stop() in flight covers its own spawn.
+   */
+  private forceKill(): void {
+    this.stopping = true;
+    killChildNow(this.process, workerSpawnDetached() ? this.managedProcessGroup : undefined);
+    for (const file of [...this.managedConnectorPaths, this.managedMcpConfigPath, this.systemPromptPath]) {
+      if (file) { try { fs.rmSync(file, { force: true }); } catch {} }
+    }
+    if (this.sessionDirPath) { try { fs.rmSync(this.sessionDirPath, { recursive: true, force: true }); } catch {} }
+  }
+
   async stop(): Promise<void> {
     if (this.diagnostics.outcome === 'pending' && !this.diagnostics.stopReason) this.diagnostics.stopReason = 'shutdown';
     this.stopping = true;
@@ -2364,23 +2382,6 @@ export class SessionProcess extends EventEmitter {
     this.restartWatcher = null;
     let exited = false;
     const exit = proc ? new Promise<void>(resolve => proc.once('exit', () => { exited = true; resolve(); })) : undefined;
-    this.resetBackgroundDispatchState();
-    if (attempt && this.execContainer) {
-      this.managedGroupStopped = await stopContainerProfile(this.execContainer, attempt.directory);
-      if (this.containerAttempt === attempt) this.containerAttempt = undefined;
-    }
-    if (group) {
-      const hostStopped = await stopProcessGroup(group);
-      this.managedGroupStopped = this.agentConfig.type === 'app-agent' ? this.managedGroupStopped && hostStopped : hostStopped;
-      if (this.managedGroupStopped && this.managedProcessGroup === group) this.managedProcessGroup = undefined;
-    }
-    await watcher?.close();
-    if (!superseded()) {
-      try { fs.rmSync(this.restartSignalPath, { force: true }); } catch {}
-      if (this.source === 'telegram' && !this.runtimeProfile) {
-        try { fs.rmSync(path.join(this.typingDir, `${this.chatId}.processing`), { force: true }); } catch {}
-      }
-    }
     // mcp-config.json under here holds fully-substituted secrets (channel bot
     // tokens, GATEWAY_API_KEY, connector grants) — it must not outlive
     // the session that needed it (issue #460). Recreated automatically on the
@@ -2401,21 +2402,46 @@ export class SessionProcess extends EventEmitter {
         fs.rmSync(path.join(this.agentConfig.workspace, '.sessions', this.sessionId), { recursive: true, force: true });
       } catch {}
     };
-    // A child that failed to spawn never exits; its 'error' handler already let go of it.
-    if (!proc || exited || (this.process !== proc && !proc.pid)) {
-      removeSessionDir();
-      return;
-    }
+    // The awaits below can outlast the shutdown deadline; until this stop has
+    // finished, the deadline must still be able to kill this spawn and wipe its secrets.
+    const untrackStop = trackForceKill(() => { killChildNow(proc, workerSpawnDetached() ? group : undefined); removeSessionDir(); });
+    try {
+      this.resetBackgroundDispatchState();
+      if (attempt && this.execContainer) {
+        this.managedGroupStopped = await stopContainerProfile(this.execContainer, attempt.directory);
+        if (this.containerAttempt === attempt) this.containerAttempt = undefined;
+      }
+      if (group) {
+        const hostStopped = await stopProcessGroup(group);
+        this.managedGroupStopped = this.agentConfig.type === 'app-agent' ? this.managedGroupStopped && hostStopped : hostStopped;
+        if (this.managedGroupStopped && this.managedProcessGroup === group) this.managedProcessGroup = undefined;
+      }
+      await watcher?.close();
+      if (!superseded()) {
+        try { fs.rmSync(this.restartSignalPath, { force: true }); } catch {}
+        if (this.source === 'telegram' && !this.runtimeProfile) {
+          try { fs.rmSync(path.join(this.typingDir, `${this.chatId}.processing`), { force: true }); } catch {}
+        }
+      }
+      // A child that failed to spawn never exits; its 'error' handler already let go of it.
+      if (!proc || exited || (this.process !== proc && !proc.pid)) {
+        removeSessionDir();
+        return;
+      }
 
-    let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
-    proc.kill('SIGTERM');
-    forceKillTimer = setTimeout(() => {
-      forceKillTimer = null;
-      if (!exited) proc.kill('SIGKILL');
-    }, 10_000);
-    await exit;
-    if (forceKillTimer !== null) clearTimeout(forceKillTimer);
-    if (this.process === proc) this.process = null;
-    removeSessionDir();
+      let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+      proc.kill('SIGTERM');
+      forceKillTimer = setTimeout(() => {
+        forceKillTimer = null;
+        if (!exited) proc.kill('SIGKILL');
+      }, SESSION_STOP_GRACE_MS);
+      await exit;
+      if (forceKillTimer !== null) clearTimeout(forceKillTimer);
+      if (this.process === proc) this.process = null;
+      removeSessionDir();
+    } finally {
+      untrackStop();
+      if (!superseded()) { this.untrackForceKill?.(); this.untrackForceKill = null; }
+    }
   }
 }

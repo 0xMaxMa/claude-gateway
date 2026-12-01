@@ -13,6 +13,8 @@ claude-gateway gateway status
 
 The default is a systemd user service. Install prompts for confirmation and starts the service. If it must survive logout, enable lingering for its operating-system user with `loginctl enable-linger USERNAME`. PM2 and system-scope systemd are also supported.
 
+Graceful shutdown has a deadline. If teardown has not finished after `GATEWAY_SHUTDOWN_TIMEOUT_MS` (default `60000`, minimum `20000`; invalid values use the default and log a warning), the gateway logs the shutdown steps still pending, SIGKILLs its remaining channel receiver, session and task-worker children, deletes their per-session secret files, and exits non-zero so the service manager restarts it. Keep the deadline below the service manager's stop timeout (systemd's default `TimeoutStopSec` is 90 s).
+
 `gateway restart` drives the currently active owner. `service start` and `service restart` can find an installed but stopped service. Start/restart exit code `2` means the action succeeded but health could not be confirmed; inspect logs before treating it as healthy.
 
 ## Observe the running system

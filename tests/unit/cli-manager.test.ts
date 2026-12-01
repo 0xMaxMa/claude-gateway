@@ -1,4 +1,7 @@
-import { detectManager, localGatewayIsLive, readLocalGateway, pidLooksLikeGateway } from '../../src/cli/manager';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { detectManager, localGatewayIsLive, readLocalGateway, pidLooksLikeGateway, removeOwnPidfile } from '../../src/cli/manager';
 
 describe('cli manager detectManager', () => {
   it('detects the user service first — `service install` creates a user unit', () => {
@@ -178,5 +181,25 @@ describe('pidLooksLikeGateway', () => {
   it('U-MG-375c: an unreadable command line is not a gateway', () => {
     expect(pidLooksLikeGateway(4242, { readCmdline: () => null })).toBe(false);
     expect(pidLooksLikeGateway(4242, { readCmdline: () => '' })).toBe(false);
+  });
+});
+
+describe('removeOwnPidfile (issue #700)', () => {
+  let dir: string;
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pidfile-')); });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('removes the pidfile this process wrote', () => {
+    const file = path.join(dir, 'gateway.pid');
+    fs.writeFileSync(file, `${process.pid}\n10850\n`);
+    expect(removeOwnPidfile(file)).toBe(true);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it("keeps another live gateway's pidfile (a signal during boot, before ours was written)", () => {
+    const file = path.join(dir, 'gateway.pid');
+    fs.writeFileSync(file, `${process.ppid}\n10850\n`);
+    expect(removeOwnPidfile(file)).toBe(false);
+    expect(fs.existsSync(file)).toBe(true);
   });
 });

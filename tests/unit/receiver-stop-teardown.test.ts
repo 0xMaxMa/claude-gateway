@@ -52,7 +52,7 @@ import { TelegramReceiver } from '../../src/telegram/receiver';
 import { DiscordReceiver } from '../../src/discord/receiver';
 import { AgentConfig } from '../../src/types';
 import { findOrphanedReceivers } from '../../src/utils/orphan-receivers';
-import { stopChildProcess } from '../../src/utils/stop-child';
+import { forceKillTracked, stopChildProcess } from '../../src/utils/stop-child';
 import type { ChildProcess } from 'child_process';
 
 const LOG_DIR = '/tmp/claude-gateway-test-logs';
@@ -255,5 +255,100 @@ describe('sweep needle matches the real receiver spawn path (issue #405)', () =>
     await stopChildProcess(proc);
 
     expect(proc.kill).toHaveBeenCalledWith('SIGTERM');
+  });
+});
+
+// ── issue #700: the shutdown deadline's synchronous force-kill ──────────────
+describe.each(CHANNELS)('%s.kill() for the shutdown deadline (issue #700)', (_name, make) => {
+  beforeEach(() => {
+    lastProcess = null;
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('SIGKILLs the live child immediately and never respawns it', () => {
+    const receiver = make();
+    receiver.start();
+    const child = lastProcess!;
+    child.exitsOnTerm = false;
+
+    receiver.kill();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+
+    // The SIGKILLed child's exit must not schedule a restart.
+    child.emit('exit', null, 'SIGKILL');
+    lastProcess = null;
+    jest.advanceTimersByTime(60_000);
+    expect(lastProcess).toBeNull();
+  });
+
+  it('kills a child respawned after the first one died, not a stale snapshot', () => {
+    const receiver = make();
+    receiver.start();
+    const first = lastProcess!;
+    // Something outside the gateway (e.g. systemd's cgroup SIGTERM) kills the
+    // child while stop() was never reached, so the receiver respawns it.
+    first.emit('exit', 0, 'SIGTERM');
+    jest.advanceTimersByTime(10_000);
+    const respawned = lastProcess!;
+    expect(respawned).not.toBe(first);
+
+    receiver.kill();
+    expect(respawned.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('cancels a pending respawn when no child is alive', () => {
+    const receiver = make();
+    receiver.start();
+    lastProcess!.emit('exit', 0, 'SIGTERM');
+    lastProcess = null;
+
+    receiver.kill();
+    jest.advanceTimersByTime(60_000);
+    expect(lastProcess).toBeNull();
+  });
+});
+
+// ── issue #700: reachable by the deadline from spawn time, with no runner ───
+describe.each(CHANNELS)('%s is registered for the shutdown deadline at start()', (_name, make) => {
+  beforeEach(() => {
+    lastProcess = null;
+  });
+
+  it('a started receiver no runner map knows about is SIGKILLed by forceKillTracked()', async () => {
+    // A runner hot-added while start() is still running is not in agentRunners
+    // yet, but its receiver child is already alive.
+    const receiver = make();
+    receiver.start();
+    const child = lastProcess!;
+    child.exitsOnTerm = false;
+
+    forceKillTracked();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    await awaitStop(receiver);
+  });
+
+  it('a detached receiver stays reachable until its own stop() settles, then drops out', async () => {
+    jest.useFakeTimers();
+    try {
+      const receiver = make();
+      receiver.start();
+      const child = lastProcess!;
+      child.exitsOnTerm = false;
+
+      const stopped = awaitStop(receiver);
+      forceKillTracked();
+      expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+      await jest.advanceTimersByTimeAsync(0);
+      await stopped;
+
+      child.kill.mockClear();
+      forceKillTracked();
+      expect(child.kill).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

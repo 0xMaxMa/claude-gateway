@@ -2,7 +2,7 @@ import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
 import { AgentConfig } from '../types';
 import { createLogger } from '../logger';
-import { stopChildProcess, STOP_GRACE_MS } from '../utils/stop-child';
+import { stopChildProcess, STOP_GRACE_MS, trackForceKill } from '../utils/stop-child';
 
 const AUTO_RESTART_DELAY_MS = 5_000;
 const MAX_RESTARTS = 3;
@@ -18,6 +18,8 @@ export class DiscordReceiver {
   private restartCount = 0;
   private slowPhaseAnnounced = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Set from start() until stop() settles, so the shutdown deadline can reach this child (#700). */
+  private untrackForceKill: (() => void) | null = null;
   private readonly logger: ReturnType<typeof createLogger>;
 
   constructor(
@@ -33,6 +35,7 @@ export class DiscordReceiver {
     this.stopping = false;
     this.restartCount = 0;
     this.slowPhaseAnnounced = false;
+    this.untrackForceKill ??= trackForceKill(() => this.kill());
     this.spawnProcess();
   }
 
@@ -113,6 +116,9 @@ export class DiscordReceiver {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    // Stays reachable by the shutdown deadline until the child has really exited.
+    const untrack = this.untrackForceKill;
+    this.untrackForceKill = null;
 
     return stopChildProcess(this.process, {
       onEscalate: (pid) =>
@@ -120,7 +126,24 @@ export class DiscordReceiver {
           `DiscordReceiver did not exit within ${STOP_GRACE_MS}ms of SIGTERM; sending SIGKILL`,
           { pid },
         ),
-    });
+    }).finally(() => untrack?.());
+  }
+
+  /**
+   * Last-resort teardown for the shutdown deadline: SIGKILL the child that is
+   * alive right now and stop any pending respawn. Synchronous because the
+   * process exits immediately afterwards (issue #700).
+   */
+  kill(): void {
+    this.stopping = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    const proc = this.process;
+    if (!proc || proc.exitCode != null || proc.signalCode != null) return;
+    this.logger.warn('DiscordReceiver force-killed by the shutdown deadline', { pid: proc.pid });
+    try { proc.kill('SIGKILL'); } catch { /* already gone */ }
   }
 
   isRunning(): boolean {

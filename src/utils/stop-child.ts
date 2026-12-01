@@ -69,3 +69,40 @@ export function stopChildProcess(
     }
   });
 }
+
+/** How long a session CLI gets to exit on SIGTERM before SessionProcess.stop() SIGKILLs it. */
+export const SESSION_STOP_GRACE_MS = 10_000;
+
+const forceKills = new Set<() => void>();
+
+/**
+ * Register a synchronous last-resort teardown for a child the gateway spawned.
+ * Register at spawn time, not when an owner is published somewhere: the
+ * shutdown deadline must reach every live child, including one whose owner is
+ * still starting or already detached (issue #700). Returns the unregister function.
+ */
+export function trackForceKill(kill: () => void): () => void {
+  forceKills.add(kill);
+  return () => { forceKills.delete(kill); };
+}
+
+/** Run every registered force-kill. One failing kill cannot skip the rest. */
+export function forceKillTracked(onError: (err: unknown) => void = (err) => console.error('[gateway] Force-kill failed:', err)): number {
+  let count = 0;
+  for (const kill of [...forceKills]) {
+    try {
+      kill();
+      count++;
+    } catch (err) {
+      onError(err);
+    }
+  }
+  return count;
+}
+
+/** SIGKILL a child, and its whole process group when it leads one, without waiting. */
+export function killChildNow(proc: ChildProcess | null | undefined, group?: number): void {
+  if (group) { try { process.kill(-group, 'SIGKILL'); } catch { /* group already gone */ } }
+  if (!proc || proc.exitCode != null || proc.signalCode != null) return;
+  try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+}

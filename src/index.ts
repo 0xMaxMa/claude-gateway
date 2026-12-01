@@ -46,14 +46,15 @@ import { ConfigWatcher, ConfigChange } from './config/watcher';
 import { AgentConfig, GatewayConfig, LogsConfig } from './types';
 import { AppsRegistry } from './apps/registry';
 import { sweepOrphanedReceivers } from './utils/orphan-receivers';
-import { registerShutdownSignals } from './shutdown-signals';
+import { createShutdownSteps, registerShutdownSignals, resolveShutdownTimeoutMs } from './shutdown-signals';
+import { forceKillTracked } from './utils/stop-child';
 import { RegistryClient } from './apps/registry-client';
 import { AppInstaller } from './apps/installer';
 import { AgentManager, applyDeclaredMemoryModes } from './apps/agent-manager';
 import { SocketServer, parseTimeoutMs } from './apps/socket-server';
 import { parseAppYaml, AppYamlService, AppYamlScript } from './apps/compose-generator';
 import { claimSupervisorEnv, classifyInvocation, resolveInvocationSignals } from './cli/command-names';
-import { defaultPidfilePath } from './cli/manager';
+import { defaultPidfilePath, removeOwnPidfile } from './cli/manager';
 import { captureRuntimeProvenance, writeRuntimeProvenance } from './safemode/provenance';
 import { expandHome as expandTilde } from './utils/paths';
 
@@ -712,16 +713,36 @@ async function main(): Promise<void> {
   // handler delegates to it once available and otherwise does the subset that
   // matters this early: stopping the runners, which are what own receivers.
   let fullShutdown: ((signal: string) => Promise<void>) | null = null;
+  const shutdownSteps = createShutdownSteps();
+  const shutdownStep = shutdownSteps.run;
+  const shutdownTimeoutMs = resolveShutdownTimeoutMs(process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS, (message) => console.warn(message));
   const bootShutdown = async (signal: string): Promise<void> => {
     if (fullShutdown) return fullShutdown(signal);
     console.log(`[gateway] Received ${signal} during startup, shutting down...`);
-    for (const scheduler of schedulers) scheduler.stop();
-    await Promise.allSettled([...agentRunners.values()].map((runner) => runner.stop()).concat(connectorSidecars.get().close()));
+    for (const scheduler of schedulers) await shutdownStep('scheduler.stop', () => scheduler.stop());
+    await Promise.all([
+      ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
+      shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
+    ]);
+    removeOwnPidfile(PIDFILE_PATH);
     console.log('[gateway] Startup shutdown complete.');
   };
   registeredShutdown = registerShutdownSignals({
     run: bootShutdown,
     onBegin: () => { isShuttingDown = true; },
+    timeoutMs: shutdownTimeoutMs,
+    onTimeout: () => {
+      const steps = shutdownSteps.pending();
+      console.error(
+        `[gateway] Shutdown did not finish within ${shutdownTimeoutMs}ms; forcing exit. ` +
+          `Shutdown step timed out: ${steps.join(', ') || '(none tracked)'}`,
+      );
+      // Every receiver, session and task-worker child registers itself at spawn
+      // time, so this reaches runners still starting or already detached too.
+      const killed = forceKillTracked((err) => console.error('[gateway] Force-kill failed:', err));
+      console.error(`[gateway] Force-killed ${killed} child process owner(s) still registered.`);
+      removeOwnPidfile(PIDFILE_PATH);
+    },
   });
 
   // Initial sync: copy shared and module skills to ~/.claude/skills/ so the Skill tool sees them
@@ -1090,46 +1111,36 @@ async function main(): Promise<void> {
   const runShutdown = async (signal: string) => {
     console.log(`[gateway] Received ${signal}, shutting down...`);
 
-    for (const scheduler of schedulers) {
-      scheduler.stop();
-    }
-
-    cronManager.stop();
-    configWatcher.stop();
+    // Every step goes through shutdownStep, which never rejects: an unguarded
+    // throw here used to reject runShutdown before any runner stopped, so
+    // exit(1) left every receiver child running (#700).
+    for (const scheduler of schedulers) await shutdownStep('scheduler.stop', () => scheduler.stop());
+    await shutdownStep('cronManager.stop', () => cronManager.stop());
+    await shutdownStep('configWatcher.stop', () => configWatcher.stop());
     clearInterval(removalTimer);
-    await agentLifecycle.close();
-    cancelBackupCleanup();
-    socketServer.stopAll();
+    await shutdownStep('agentLifecycle.close', () => agentLifecycle.close());
+    await shutdownStep('cancelBackupCleanup', () => cancelBackupCleanup());
+    await shutdownStep('socketServer.stopAll', () => socketServer.stopAll());
 
     // Every teardown below must run even if an earlier one throws. Previously a
     // rejection here propagated and the process hung with its children still
     // parented — recoverable. Now that a failed shutdown exits the process, an
     // unguarded throw would *guarantee* the remaining receivers reparent to
     // init: precisely the bug this file is fixing (issue #405).
-    const settled = await Promise.allSettled([
-      router.stop(),
-      connectorSidecars.get().close(),
+    await Promise.all([
+      shutdownStep('router.stop', () => router.stop()),
+      shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
       // Runners stop concurrently, not serially. Teardown is now awaited, and
       // the Discord receiver always takes ~2s to exit (its receiver-server
       // force-exits on an unconditional timer), so serial stops would multiply
       // that by the agent count and risk a supervisor's stop timeout (docker
       // stop's 10s default, TimeoutStopSec) SIGKILLing the gateway mid-teardown
       // — re-orphaning the very receivers this protects.
-      ...[...agentRunners.values()].map((runner) => runner.stop()),
+      ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
     ]);
 
-    for (const result of settled) {
-      if (result.status === 'rejected') {
-        console.error('[gateway] Shutdown step failed:', result.reason);
-      }
-    }
-
     // Remove the pidfile so the CLI does not treat a stale pid as a live gateway.
-    try {
-      fs.unlinkSync(PIDFILE_PATH);
-    } catch {
-      /* already gone — fine */
-    }
+    removeOwnPidfile(PIDFILE_PATH);
 
     console.log('[gateway] Shutdown complete.');
   };

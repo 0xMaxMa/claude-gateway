@@ -23,6 +23,7 @@ import type { RuntimeProfile } from './runtime-profile';
 import type { InputImage } from './input-image';
 import { assertContainerBinding, prepareContainerProfile, containerNode, CONTAINER_SUPERVISOR, stopContainerProfile } from '../orchestration/container';
 import { recordProcessRoot, stopProcessGroup, workerSpawnDetached } from '../orchestration/process-supervisor';
+import { killChildNow, trackForceKill } from '../utils/stop-child';
 
 export interface CodexProcessOptions {
   agent: AgentConfig;
@@ -324,6 +325,9 @@ export class CodexProcess extends EventEmitter {
       : spawn(bin, args, { cwd: agent.workspace, env, stdio: 'pipe', detached: workerSpawnDetached(), windowsHide: true });
     this.group = child.pid;
     recordProcessRoot(child);
+    // Spawned detached, so the gateway's own exit would not take it down (#700).
+    const untrackForceKill = trackForceKill(() => killChildNow(child, workerSpawnDetached() ? child.pid : undefined));
+    child.once('close', untrackForceKill);
     this.traceTimer = setInterval(() => { void this.captureTrace(); }, agent.type === 'app-agent' ? 2000 : 500);
     this.traceTimer.unref();
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
