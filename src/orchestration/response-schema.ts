@@ -54,7 +54,7 @@ export const ORCHESTRATION_RESPONSE_SCHEMA: Record<string, unknown> = deepFreeze
     },
     notify_user: {
       type: 'boolean',
-      description: 'Only on an internal progress-review turn, where the instructions define it: whether the user should receive this update. Omit this field entirely on every other turn.',
+      description: 'Only on an internal progress-review turn or an automatic task-report turn: whether the user should receive this reply. On a report turn, set it to false only when this result was already communicated and there is nothing new to tell the user. Omit this field entirely on every other turn.',
     },
     follow_up: {
       type: 'string',

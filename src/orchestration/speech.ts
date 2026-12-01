@@ -86,7 +86,7 @@ function payloadSpan(text: string): { body: string; start: number; end: number }
     ? { body: text.slice(opening, closed), start, end } : undefined;
 }
 
-export function splitSpeechResponse(raw: string): { display: string; spoken: string; outcome: ResponseTextOutcome; followUp?: FollowUp } {
+export function splitSpeechResponse(raw: string): { display: string; spoken: string; outcome: ResponseTextOutcome; followUp?: FollowUp; notifyUser?: boolean } {
   const text = raw.trim();
   // A short conversational answer is already suitable speech. Preserve its language and
   // wording; never truncate reports or read code/URLs/JSON aloud. Applied to whatever text
@@ -102,13 +102,15 @@ export function splitSpeechResponse(raw: string): { display: string; spoken: str
   if (!payload) return { display: raw, spoken: speakable(text), outcome: 'plain' };
   let value: unknown;
   try { value = JSON.parse(payload.body); } catch { /* Truncated or invalid; degrade below. */ }
-  const fields = (value && typeof value === 'object' ? value : {}) as { display_text?: unknown; spoken_text?: unknown; follow_up?: unknown };
+  const fields = (value && typeof value === 'object' ? value : {}) as { display_text?: unknown; spoken_text?: unknown; follow_up?: unknown; notify_user?: unknown };
+  // The declared notify decision, read structurally (never from display_text wording).
+  const notify = typeof fields.notify_user === 'boolean' ? { notifyUser: fields.notify_user } : {};
   if (typeof fields.display_text === 'string' && fields.display_text.trim()) {
     const spoken = typeof fields.spoken_text === 'string' ? fields.spoken_text.trim() : '';
     // Fail closed for malformed/over-budget speech, rather than reading the full report, and for
     // audio tags alone, which leave a model that does not perform them nothing to say.
     const followUp = FOLLOW_UPS.find(value => value === fields.follow_up);
-    return { display: fields.display_text, spoken: spoken.length <= SPOKEN_TEXT_LIMIT && !/```/.test(spoken) && stripAudioTags(spoken).trim() ? spoken : '', outcome: 'structured', ...(followUp ? { followUp } : {}) };
+    return { display: fields.display_text, spoken: spoken.length <= SPOKEN_TEXT_LIMIT && !/```/.test(spoken) && stripAudioTags(spoken).trim() ? spoken : '', outcome: 'structured', ...(followUp ? { followUp } : {}), ...notify };
   }
   // No usable display_text. Publishing `raw` here is what used to put the JSON object itself
   // into the user's chat, so publish the prose around it instead, and an explicit notice when
@@ -117,7 +119,7 @@ export function splitSpeechResponse(raw: string): { display: string; spoken: str
   // runtime.ts's response.schema_unstructured event, which records it for every turn kind.
   const remainder = `${text.slice(0, payload.start)}\n${text.slice(payload.end)}`;
   const display = /[\p{L}\p{N}]/u.test(remainder) ? remainder.trim() : UNREADABLE_DISPLAY_NOTICE;
-  return { display, spoken: speakable(display), outcome: value ? 'empty_display' : 'unreadable' };
+  return { display, spoken: speakable(display), outcome: value ? 'empty_display' : 'unreadable', ...notify };
 }
 
 
