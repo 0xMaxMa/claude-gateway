@@ -72,3 +72,10 @@ test('daily quota needs structured per-day evidence, not a generic RESOURCE_EXHA
 test('an empty transcript is recognized as no speech, not an unknown failure', () => {
   expect(describeVoiceError('EMPTY_TRANSCRIPT')).toEqual({ category: 'no_speech', message: 'No speech was recognized. Please speak again.', retryable: true });
 });
+
+test('ElevenLabs voice_not_fine_tuned is a recognized voice/model diagnostic, not unknown (getpod#3476)', () => {
+  const error = providerVoiceError('TTS', 400, { detail: { status: 'voice_not_fine_tuned', message: "Voice is not fine-tuned and cannot be used" } });
+  expect(error.code).toBe('TTS_PROVIDER_ERROR_HTTP_400_REASON_MODEL');
+  expect(describeVoiceError(error).category).toBe('model');
+  expect(providerVoiceError('TTS', undefined, { detail: { status: 'voice_not_fine_tuned' } }).code).toBe('TTS_PROVIDER_ERROR_REASON_MODEL');
+});
