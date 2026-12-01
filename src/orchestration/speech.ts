@@ -86,7 +86,7 @@ function payloadSpan(text: string): { body: string; start: number; end: number }
     ? { body: text.slice(opening, closed), start, end } : undefined;
 }
 
-export function splitSpeechResponse(raw: string): { display: string; spoken: string; outcome: ResponseTextOutcome; followUp?: FollowUp; notifyUser?: boolean } {
+export function splitSpeechResponse(raw: string): { display: string; spoken: string; outcome: ResponseTextOutcome; followUp?: FollowUp; silence?: DeclaredSilence } {
   const text = raw.trim();
   // A short conversational answer is already suitable speech. Preserve its language and
   // wording; never truncate reports or read code/URLs/JSON aloud. Applied to whatever text
@@ -103,14 +103,12 @@ export function splitSpeechResponse(raw: string): { display: string; spoken: str
   let value: unknown;
   try { value = JSON.parse(payload.body); } catch { /* Truncated or invalid; degrade below. */ }
   const fields = (value && typeof value === 'object' ? value : {}) as { display_text?: unknown; spoken_text?: unknown; follow_up?: unknown; notify_user?: unknown };
-  // The declared notify decision, read structurally (never from display_text wording).
-  const notify = typeof fields.notify_user === 'boolean' ? { notifyUser: fields.notify_user } : {};
   if (typeof fields.display_text === 'string' && fields.display_text.trim()) {
     const spoken = typeof fields.spoken_text === 'string' ? fields.spoken_text.trim() : '';
     // Fail closed for malformed/over-budget speech, rather than reading the full report, and for
     // audio tags alone, which leave a model that does not perform them nothing to say.
     const followUp = FOLLOW_UPS.find(value => value === fields.follow_up);
-    return { display: fields.display_text, spoken: spoken.length <= SPOKEN_TEXT_LIMIT && !/```/.test(spoken) && stripAudioTags(spoken).trim() ? spoken : '', outcome: 'structured', ...(followUp ? { followUp } : {}), ...notify };
+    return { display: fields.display_text, spoken: spoken.length <= SPOKEN_TEXT_LIMIT && !/```/.test(spoken) && stripAudioTags(spoken).trim() ? spoken : '', outcome: 'structured', ...(followUp ? { followUp } : {}) };
   }
   // No usable display_text. Publishing `raw` here is what used to put the JSON object itself
   // into the user's chat, so publish the prose around it instead, and an explicit notice when
@@ -118,8 +116,23 @@ export function splitSpeechResponse(raw: string): { display: string; spoken: str
   // schema is declared on every turn, so reaching here means the model did not honour it. See
   // runtime.ts's response.schema_unstructured event, which records it for every turn kind.
   const remainder = `${text.slice(0, payload.start)}\n${text.slice(payload.end)}`;
-  const display = /[\p{L}\p{N}]/u.test(remainder) ? remainder.trim() : UNREADABLE_DISPLAY_NOTICE;
-  return { display, spoken: speakable(display), outcome: value ? 'empty_display' : 'unreadable', ...notify };
+  const prose = /[\p{L}\p{N}]/u.test(remainder);
+  const display = prose ? remainder.trim() : UNREADABLE_DISPLAY_NOTICE;
+  // A payload that is the whole turn may declare that there is nothing to say. Read structurally,
+  // never from wording; whether that silence is honoured is the caller's decision (#704).
+  const silence: DeclaredSilence | undefined = !value || prose ? undefined
+    : fields.notify_user === false ? 'notify_user' : emptyReplyValue(value) ? 'empty_reply' : undefined;
+  return { display, spoken: speakable(display), outcome: value ? 'empty_display' : 'unreadable', ...(silence ? { silence } : {}) };
+}
+
+/** How an empty payload declared it has nothing to tell the user: an explicit notify_user:false,
+ * or a reply object that holds nothing but empty display_text/spoken_text and follow_up. */
+export type DeclaredSilence = 'notify_user' | 'empty_reply';
+function emptyReplyValue(value: unknown): boolean {
+  const reply = value as { display_text?: unknown; spoken_text?: unknown };
+  return Boolean(value) && typeof value === 'object' && typeof reply.display_text === 'string' && !reply.display_text.trim() &&
+    (reply.spoken_text === undefined || (typeof reply.spoken_text === 'string' && !reply.spoken_text.trim())) &&
+    Object.keys(value as object).every(key => key === 'display_text' || key === 'spoken_text' || key === 'follow_up');
 }
 
 
@@ -127,10 +140,7 @@ export function splitSpeechResponse(raw: string): { display: string; spoken: str
  * empty and that holds no other field than follow_up (which a report turn may always declare). */
 export function isEmptyReply(raw: string): boolean {
   try {
-    const value = JSON.parse(raw);
-    return Boolean(value) && typeof value.display_text === 'string' && !value.display_text.trim() &&
-      (value.spoken_text === undefined || (typeof value.spoken_text === 'string' && !value.spoken_text.trim())) &&
-      Object.keys(value).every(key => key === 'display_text' || key === 'spoken_text' || key === 'follow_up');
+    return emptyReplyValue(JSON.parse(raw));
   } catch { return !raw.trim(); }
 }
 

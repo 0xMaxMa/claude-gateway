@@ -1871,14 +1871,13 @@ export class AgentOrchestrationRuntime {
       const controlSilent=userTookControl&&!response.interrupted&&(emptyControlReply||failedTaskActions)||!response.interrupted&&!failedTaskActions&&emptyControlReply&&(userControlCommand||controlStepTasks.some(taskId=>this.store.get("SELECT action_id FROM task_commands WHERE decision_id=? AND conversation_id=? AND task_id=? AND command_type='update' LIMIT 1",decision.decisionId,receipt.conversationId,taskId)));
       // An automatic task-report turn may decline to notify (#704): the result was already
       // communicated (often in the turn that raced this notification), so publishing nothing
-      // is the correct outcome, not an unreadable reply. Decided only from the structured
-      // payload: an empty display_text with an explicit notify_user:false, or a reply object
-      // that says nothing. Text that already streamed live (a non-empty display_text, or prose
-      // around the payload) cannot be withdrawn, so it is published as usual. Control steps
-      // keep #629's contract (silent only when a command backs it).
+      // is the correct outcome, not an unreadable reply. Decided only from the structured payload
+      // (parsed.silence) and task state. Text that already streamed live cannot be withdrawn, so
+      // it is published as usual. Control steps keep #629's contract (silent only when a command
+      // backs it). A failure or a wait for the user is never silenced: it is always news.
       const reportSilent = Boolean(active.notification && !questionReview && !review && !controlStepTasks.length && !response.interrupted &&
-        !failedTaskActions && !streamedDisplay.trim() && parsed.outcome === 'empty_display' &&
-        (parsed.notifyUser === false || isEmptyReply(response.text)));
+        !failedTaskActions && !streamedDisplay.trim() && parsed.silence && !this.store.get(`SELECT n.id FROM notifications n JOIN tasks t ON t.id=n.task_id
+          WHERE n.decision_id=? AND n.status='assigned' AND (t.state IN ('failed','waiting_input','needs_reconciliation') OR json_extract(t.snapshot_json,'$.pendingQuestion') IS NOT NULL) LIMIT 1`, decision.decisionId));
       const surfaces = review ?? { display: speechEnabled ? stripAudioTags(parsed.display) : parsed.display, spoken: speechEnabled ? parsed.spoken : '' };
       // No silent failures. A plain-text reply loses nothing (the fallback IS the reply), so
       // an ordinary turn that answered in prose is still not an anomaly; but a turn that DID
@@ -1940,17 +1939,18 @@ export class AgentOrchestrationRuntime {
         this.store.run("UPDATE conversation_decisions SET notification_ids_json='[]' WHERE id=?",decision.decisionId);
       }
       const silent = Boolean(questionReview || intakeSilent || controlSilent || review?.silent || reportSilent);
-      // A turn that is silent by design honoured the schema; recording it as a failure is what
-      // buried the real leaks among false positives (#704). A payload that could not be read
-      // at all lost a reply whatever the turn kind, so it stays loud.
-      if (code && (!silent || code === 'PROGRESS_REVIEW_UNPARSED' || code === 'RESPONSE_PAYLOAD_UNREADABLE')) {
+      // A question review or an explicit notify_user:false is silent by design and honoured the
+      // schema; recording it as a failure buried the real leaks among false positives (#704).
+      // A bare empty reply on a report is silenced but stays visible to operators.
+      const declinedByDesign = code === 'RESPONSE_DISPLAY_EMPTY' && (questionReview || (reportSilent && parsed.silence === 'notify_user'));
+      if (code && !controlSilent && !declinedByDesign) {
         this.store.transaction(() => this.store.appendEvent(receipt.conversationId, 'response.schema_unstructured', { responseId: decision.responseId, code, turn: turnKind, bytes: Buffer.byteLength(response.text) }));
         console.warn(JSON.stringify({ ts: new Date().toISOString(), level: 'warn', event: 'Agent turn did not honour the declared response schema', agentId: this.agent.id, sessionId, referenceId: decision.responseId, decisionId: decision.decisionId, turn: turnKind, code, bytes: Buffer.byteLength(response.text) }));
       }
       if (reportSilent) {
         const taskVersions = this.store.all("SELECT task_id,task_state_version FROM notifications WHERE decision_id=? AND status='assigned'", decision.decisionId)
           .map(row => ({ taskId: String(row.task_id), stateVersion: Number(row.task_state_version) }));
-        const declared = parsed.notifyUser === false ? 'notify_user' : 'empty_reply';
+        const declared = parsed.silence;
         this.store.transaction(() => this.store.appendEvent(receipt.conversationId, 'response.report_silent', { responseId: decision.responseId, tasks: taskVersions, declared }));
         console.info(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'Task report turn declared nothing new to tell the user', agentId: this.agent.id, sessionId, referenceId: decision.responseId, decisionId: decision.decisionId, declared, taskIds: taskVersions.map(task => task.taskId) }));
       }

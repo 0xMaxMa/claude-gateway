@@ -13,14 +13,18 @@ import {UNREADABLE_DISPLAY_NOTICE} from '../../../src/orchestration/speech';
 // #704: an automatic task-report turn that declares nothing new must publish nothing,
 // instead of the "could not produce a readable reply" notice in chat and voice.
 type Case = {
-  name: string; reply: string; turn?: 'notification' | 'user' | 'question-review'; mixed?: boolean;
+  name: string; reply: string; turn?: 'notification' | 'user' | 'question-review'; mixed?: boolean; failed?: boolean;
   expected: string; silent: boolean; schemaCode?: string; noReportEvent?: boolean;
 };
 const cases: Case[] = [
   // Real payloads from the reported occurrences.
   {name:'notify_user false (2026-12-01 race)',reply:'{"display_text":"","notify_user":false,"spoken_text":""}',expected:'',silent:true},
   {name:'notify_user false, keys reordered, no spoken_text',reply:'{"notify_user":false,"display_text":""}',expected:'',silent:true},
-  {name:'empty reply with follow_up none (2026-10-28)',reply:'{"display_text":"","follow_up":"none"}',expected:'',silent:true},
+  // A bare empty reply is silenced, but stays visible to operators as a schema warning.
+  {name:'empty reply with follow_up none (2026-10-28)',reply:'{"display_text":"","follow_up":"none"}',expected:'',silent:true,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
+  {name:'fenced empty reply',reply:'```json\n{"display_text":"","follow_up":"none"}\n```',expected:'',silent:true,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
+  // A failure is always news: it is never silenced.
+  {name:'failed task report is never silenced',reply:'{"display_text":"","notify_user":false}',failed:true,expected:UNREADABLE_DISPLAY_NOTICE,silent:false,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
   // A display_text streams live, so it is published rather than withdrawn.
   {name:'notify_user false with a display_text is published',reply:'{"notify_user":false,"display_text":"Already reported."}',expected:'Already reported.',silent:false},
   {name:'mixed batch: supervised running + terminal task (2026-11-19)',reply:'{"display_text":"","notify_user":false,"spoken_text":""}',mixed:true,expected:'',silent:true},
@@ -35,7 +39,7 @@ const cases: Case[] = [
   {name:'user turn keeps today\'s behaviour',reply:'{"display_text":"","notify_user":false}',turn:'user',expected:UNREADABLE_DISPLAY_NOTICE,silent:false,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
 ];
 
-test.each(cases)('task-report silence: $name', async ({reply,turn='notification',mixed,expected,silent,schemaCode,noReportEvent}) => {
+test.each(cases)('task-report silence: $name', async ({reply,turn='notification',mixed,failed,expected,silent,schemaCode,noReportEvent}) => {
   const root=mkdtempSync(join(tmpdir(),'report-silence-')),dir=join(root,'a'),workspace=join(dir,'workspace');
   mkdirSync(workspace,{recursive:true});writeFileSync(join(workspace,'CLAUDE.md'),'Identity');
   const agent={id:'a',description:'fixture',env:'',workspace,claude:{model:'fixture',extraFlags:[]}} as AgentConfig;
@@ -57,7 +61,7 @@ test.each(cases)('task-report silence: $name', async ({reply,turn='notification'
     const spawn=(title:string,actionId:string)=>runtime.tasks.spawn({...input,...decision,principalId:'owner',execute:true,writeMemory:false,actionId},{title,instructions:title,targetProfile:'default-worker'});
     const done=spawn('Build','spawn-a');
     const attempt=runtime.tasks.claim(done.taskId)!;
-    runtime.tasks.finish(attempt.attemptId,attempt.generation,{type:'completed',result:{summary:'Build finished',artifactIds:[]}});
+    runtime.tasks.finish(attempt.attemptId,attempt.generation,failed?{type:'failed',failure:{code:'BUILD_FAILED',message:'Build failed',observedAt:Date.now()}}:{type:'completed',result:{summary:'Build finished',artifactIds:[]}});
     if(mixed){
       // A supervised running task next to a terminal one is not a progress review.
       const running=spawn('Watch','spawn-b');runtime.tasks.claim(running.taskId);
@@ -137,7 +141,8 @@ test.each([
       expect(notificationB.status).toBe('handled');
       expect(prompts.at(-1)).toContain(b.taskId);
       const turn=runtime.store.get('SELECT notification_ids_json FROM conversation_decisions WHERE id=?',String(notificationB.decision_id))!;
-      expect(JSON.parse(String(turn.notification_ids_json))).toEqual(expect.arrayContaining([notificationA.id]));
+      const lateId=runtime.store.get("SELECT n.id FROM notifications n JOIN tasks t ON t.id=n.task_id WHERE n.task_id=? AND n.task_state_version=t.state_version",b.taskId)!.id;
+      expect(JSON.parse(String(turn.notification_ids_json))).toEqual(expect.arrayContaining([notificationA.id,lateId]));
       expect(runtime.store.all("SELECT id FROM notifications WHERE status!='handled'")).toHaveLength(0);
     }else expect(notificationB.status).toBe('pending');
   }finally{await runtime.close();(history as any).db.close();HistoryDB.evict(root,'a');rmSync(root,{recursive:true,force:true});}
