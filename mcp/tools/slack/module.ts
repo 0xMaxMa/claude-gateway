@@ -21,6 +21,7 @@ import type { ToolModule, McpToolDefinition, McpToolResult, ToolVisibility } fro
 // "Cannot find module" from an installed package). `npm run build` must have
 // run at least once for this import to resolve locally.
 import { SlackClient } from '../../../dist/api/slack-client.js';
+import { toSlackMrkdwn } from '../../../dist/slack/mrkdwn.js';
 import { MAX_ATTACHMENT_BYTES } from '../shared/limits';
 import { assertOriginChat, resolveIsolateMediaPath } from '../shared/isolate';
 
@@ -148,9 +149,9 @@ export class SlackModule implements ToolModule {
         files.length > 0
           ? await client.uploadFiles(chatId, paths, {
               threadTs: threadId || undefined,
-              initialComment: text || undefined,
+              initialComment: text ? toSlackMrkdwn(text) : undefined,
             })
-          : await client.postMessage(chatId, text, threadId || undefined);
+          : await client.postMessage(chatId, toSlackMrkdwn(text), threadId || undefined);
       if (!sent.ok) {
         return { content: [{ type: 'text', text: `slack_reply failed: ${sent.error}` }], isError: true };
       }
