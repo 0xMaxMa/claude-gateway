@@ -4743,12 +4743,26 @@ export class AgentRunner extends EventEmitter {
   canRemoveFromConfig(): boolean {
     return !(this.orchestrationStarting && !this.orchestration) && !this.orchestration?.hasPendingWork() && ![...this.sessions.values()].some(s=>s.isProcessing);
   }
+  /**
+   * The `stop()` step currently awaited, so a shutdown that hits its deadline
+   * can log exactly where this runner is stuck (issue #700).
+   */
+  stopPhase: string | null = null;
+
+  /** Shutdown-deadline escape hatch: SIGKILL live receiver children now. */
+  forceKillReceivers(): void {
+    this.receiver?.kill();
+    this.discordReceiver?.kill();
+  }
+
   async stop(preserveConfigurationWatchers = false): Promise<void> {
     this.stopping = true;
     if(!preserveConfigurationWatchers)for(const handler of this.shutdownHandlers.splice(0))handler();
     this.sessionCompactionScheduler?.stop();
     if (this.orchestrationStarting) {
+      this.stopPhase = 'orchestrationStarting';
       const orchestration = await this.orchestrationStarting.catch(() => undefined);
+      this.stopPhase = 'orchestration.close';
       await orchestration?.close();
       this.orchestration = undefined;
       this.orchestrationStarting = undefined;
@@ -4763,6 +4777,7 @@ export class AgentRunner extends EventEmitter {
       const srv = this.callbackServer;
       this.callbackServer = null;
       srv.closeAllConnections?.();
+      this.stopPhase = 'callbackServer.close';
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
     for (const buf of this.channelCoalesce.values()) {
@@ -4787,11 +4802,13 @@ export class AgentRunner extends EventEmitter {
     // started again, rather than short-circuiting on a stale snapshot.
     this.whatsappConfigSnapshot = undefined;
     this.stopLineReply();
+    this.stopPhase = 'receivers+sessions.stop';
     await Promise.all([
       ...receiversStopped,
       ...[...this.sessions.values()].map((s) => s.stop()),
     ]);
     this.sessions.clear();
+    this.stopPhase = null;
   }
 
   /**

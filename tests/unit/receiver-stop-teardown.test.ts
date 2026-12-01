@@ -257,3 +257,56 @@ describe('sweep needle matches the real receiver spawn path (issue #405)', () =>
     expect(proc.kill).toHaveBeenCalledWith('SIGTERM');
   });
 });
+
+// ── issue #700: the shutdown deadline's synchronous force-kill ──────────────
+describe.each(CHANNELS)('%s.kill() for the shutdown deadline (issue #700)', (_name, make) => {
+  beforeEach(() => {
+    lastProcess = null;
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('SIGKILLs the live child immediately and never respawns it', () => {
+    const receiver = make();
+    receiver.start();
+    const child = lastProcess!;
+    child.exitsOnTerm = false;
+
+    receiver.kill();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+
+    // The SIGKILLed child's exit must not schedule a restart.
+    child.emit('exit', null, 'SIGKILL');
+    lastProcess = null;
+    jest.advanceTimersByTime(60_000);
+    expect(lastProcess).toBeNull();
+  });
+
+  it('kills a child respawned after the first one died, not a stale snapshot', () => {
+    const receiver = make();
+    receiver.start();
+    const first = lastProcess!;
+    // Something outside the gateway (e.g. systemd's cgroup SIGTERM) kills the
+    // child while stop() was never reached, so the receiver respawns it.
+    first.emit('exit', 0, 'SIGTERM');
+    jest.advanceTimersByTime(10_000);
+    const respawned = lastProcess!;
+    expect(respawned).not.toBe(first);
+
+    receiver.kill();
+    expect(respawned.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('cancels a pending respawn when no child is alive', () => {
+    const receiver = make();
+    receiver.start();
+    lastProcess!.emit('exit', 0, 'SIGTERM');
+    lastProcess = null;
+
+    receiver.kill();
+    jest.advanceTimersByTime(60_000);
+    expect(lastProcess).toBeNull();
+  });
+});

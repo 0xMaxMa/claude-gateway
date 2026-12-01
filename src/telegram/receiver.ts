@@ -114,6 +114,23 @@ export class TelegramReceiver {
     });
   }
 
+  /**
+   * Last-resort teardown for the shutdown deadline: SIGKILL the child that is
+   * alive right now and stop any pending respawn. Synchronous because the
+   * process exits immediately afterwards (issue #700).
+   */
+  kill(): void {
+    this.stopping = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    const proc = this.process;
+    if (!proc || proc.exitCode != null || proc.signalCode != null) return;
+    this.logger.warn('TelegramReceiver force-killed by the shutdown deadline', { pid: proc.pid });
+    try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+
   isRunning(): boolean {
     return this.process !== null && !this.process.killed;
   }

@@ -50,6 +50,26 @@ export function requestExitCode(code: number): void {
   pendingExitCode = code;
 }
 
+/** Default shutdown deadline: below systemd's 90 s `TimeoutStopSec`, above the 5 s receiver grace. */
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 60_000;
+const MIN_SHUTDOWN_TIMEOUT_MS = 1_000;
+/** Largest delay `setTimeout` honours; anything above it fires after ~1 ms. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/**
+ * Parse `GATEWAY_SHUTDOWN_TIMEOUT_MS`. Must never yield a delay that fires
+ * early: `Number('')` is 0 and an over-max delay overflows to ~1 ms, either of
+ * which would kill every graceful shutdown. Anything that is not a plain
+ * integer >= 1000 falls back to the default; huge values are clamped.
+ */
+export function resolveShutdownTimeoutMs(raw: string | undefined): number {
+  const value = raw?.trim() ?? '';
+  if (!/^\d+$/.test(value)) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  const ms = Number(value);
+  if (ms < MIN_SHUTDOWN_TIMEOUT_MS) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  return Math.min(ms, MAX_TIMER_DELAY_MS);
+}
+
 export interface ShutdownSignalOptions {
   /** The teardown itself. Invoked at most once, no matter how many signals arrive. */
   run: (signal: string) => Promise<void>;
@@ -61,6 +81,19 @@ export interface ShutdownSignalOptions {
   onError?: (err: unknown) => void;
   /** Overridable for tests. Defaults to the real `process`. */
   target?: { on(event: string, listener: () => void): unknown };
+  /**
+   * Deadline for `run`. If it has not settled by then the process exits anyway
+   * (the requested code, else 1) so a supervisor can restart it. Without this a
+   * single never-settling teardown step kept the gateway alive but deaf
+   * forever — `Restart=always` only fires on exit (issue #700).
+   */
+  timeoutMs?: number;
+  /**
+   * Called synchronously when the deadline fires, just before exiting. Must
+   * kill whatever children are alive *now* (not a snapshot) so none outlive
+   * the forced exit.
+   */
+  onTimeout?: () => void;
 }
 
 /**
@@ -75,6 +108,7 @@ export function registerShutdownSignals(
   const onError =
     opts.onError ?? ((err: unknown) => console.error('[gateway] Shutdown failed:', err));
   const target = opts.target ?? process;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
   let inFlight: Promise<void> | null = null;
   // Captured once, by whichever signal actually starts the teardown — not
@@ -84,13 +118,27 @@ export function registerShutdownSignals(
   // must not let an unrelated `requestExitCode()` call made in that window
   // change the exit code of a shutdown it didn't start.
   let exitCode = 0;
+  // Once the deadline has exited the process, a teardown that settles late
+  // must not call exit() a second time with a different code.
+  let forcedExit = false;
 
   const shutdown = (signal: string): Promise<void> => {
     if (inFlight) return inFlight;
     exitCode = pendingExitCode;
     pendingExitCode = 0;
     opts.onBegin?.(signal);
-    inFlight = opts.run(signal);
+    const deadline = setTimeout(() => {
+      forcedExit = true;
+      try {
+        opts.onTimeout?.();
+      } catch (err) {
+        onError(err);
+      }
+      exit(exitCode !== 0 ? exitCode : 1);
+    }, timeoutMs);
+    // Never the reason the process stays alive after a clean teardown.
+    deadline.unref?.();
+    inFlight = opts.run(signal).finally(() => clearTimeout(deadline));
     return inFlight;
   };
 
@@ -101,10 +149,12 @@ export function registerShutdownSignals(
       // signal — holding its port and its children — which is a worse outcome
       // than an unclean exit. Exit non-zero so the failure stays visible.
       void shutdown(signal).then(
-        () => exit(exitCode),
+        () => {
+          if (!forcedExit) exit(exitCode);
+        },
         (err) => {
           onError(err);
-          exit(1);
+          if (!forcedExit) exit(1);
         },
       );
     });

@@ -46,7 +46,7 @@ import { ConfigWatcher, ConfigChange } from './config/watcher';
 import { AgentConfig, GatewayConfig, LogsConfig } from './types';
 import { AppsRegistry } from './apps/registry';
 import { sweepOrphanedReceivers } from './utils/orphan-receivers';
-import { registerShutdownSignals } from './shutdown-signals';
+import { registerShutdownSignals, resolveShutdownTimeoutMs } from './shutdown-signals';
 import { RegistryClient } from './apps/registry-client';
 import { AppInstaller } from './apps/installer';
 import { AgentManager, applyDeclaredMemoryModes } from './apps/agent-manager';
@@ -712,16 +712,61 @@ async function main(): Promise<void> {
   // handler delegates to it once available and otherwise does the subset that
   // matters this early: stopping the runners, which are what own receivers.
   let fullShutdown: ((signal: string) => Promise<void>) | null = null;
+  // Shutdown steps still pending, so the deadline can name the one that hung —
+  // the incident in issue #700 left no log of which step never settled.
+  // Value: optional probe for where inside the step it is stuck.
+  const pendingShutdownSteps = new Map<string, (() => string | null) | undefined>();
+  const shutdownStep = async <T>(
+    label: string,
+    step: () => T | Promise<T>,
+    phase?: () => string | null,
+  ): Promise<T> => {
+    pendingShutdownSteps.set(label, phase);
+    try {
+      return await step();
+    } finally {
+      pendingShutdownSteps.delete(label);
+    }
+  };
+  const shutdownTimeoutMs = resolveShutdownTimeoutMs(process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS);
   const bootShutdown = async (signal: string): Promise<void> => {
     if (fullShutdown) return fullShutdown(signal);
     console.log(`[gateway] Received ${signal} during startup, shutting down...`);
     for (const scheduler of schedulers) scheduler.stop();
-    await Promise.allSettled([...agentRunners.values()].map((runner) => runner.stop()).concat(connectorSidecars.get().close()));
+    await Promise.allSettled([
+      ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
+      shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
+    ]);
     console.log('[gateway] Startup shutdown complete.');
   };
   registeredShutdown = registerShutdownSignals({
     run: bootShutdown,
     onBegin: () => { isShuttingDown = true; },
+    timeoutMs: shutdownTimeoutMs,
+    onTimeout: () => {
+      const steps = [...pendingShutdownSteps].map(([label, phase]) => {
+        const at = phase?.();
+        return at ? `${label} (at ${at})` : label;
+      });
+      console.error(
+        `[gateway] Shutdown did not finish within ${shutdownTimeoutMs}ms; forcing exit. ` +
+          `Shutdown step timed out: ${steps.join(', ') || '(none tracked)'}`,
+      );
+      // Read the runner map now, not at signal time: a receiver respawned after
+      // the signal must die too, or it outlives the forced exit as an orphan.
+      for (const runner of agentRunners.values()) {
+        try {
+          runner.forceKillReceivers();
+        } catch (err) {
+          console.error('[gateway] Force-kill of receivers failed:', err);
+        }
+      }
+      try {
+        fs.unlinkSync(PIDFILE_PATH);
+      } catch {
+        /* already gone — fine */
+      }
+    },
   });
 
   // Initial sync: copy shared and module skills to ~/.claude/skills/ so the Skill tool sees them
@@ -1094,10 +1139,20 @@ async function main(): Promise<void> {
       scheduler.stop();
     }
 
-    cronManager.stop();
+    // A throw from either of these used to reject runShutdown before any
+    // runner stopped, so exit(1) left every receiver child running (#700).
+    try {
+      cronManager.stop();
+    } catch (err) {
+      console.error('[gateway] Shutdown step failed: cronManager.stop', err);
+    }
     configWatcher.stop();
     clearInterval(removalTimer);
-    await agentLifecycle.close();
+    try {
+      await shutdownStep('agentLifecycle.close', () => agentLifecycle.close());
+    } catch (err) {
+      console.error('[gateway] Shutdown step failed: agentLifecycle.close', err);
+    }
     cancelBackupCleanup();
     socketServer.stopAll();
 
@@ -1107,15 +1162,15 @@ async function main(): Promise<void> {
     // unguarded throw would *guarantee* the remaining receivers reparent to
     // init: precisely the bug this file is fixing (issue #405).
     const settled = await Promise.allSettled([
-      router.stop(),
-      connectorSidecars.get().close(),
+      shutdownStep('router.stop', () => router.stop()),
+      shutdownStep('connectorSidecars.close', () => connectorSidecars.get().close()),
       // Runners stop concurrently, not serially. Teardown is now awaited, and
       // the Discord receiver always takes ~2s to exit (its receiver-server
       // force-exits on an unconditional timer), so serial stops would multiply
       // that by the agent count and risk a supervisor's stop timeout (docker
       // stop's 10s default, TimeoutStopSec) SIGKILLing the gateway mid-teardown
       // — re-orphaning the very receivers this protects.
-      ...[...agentRunners.values()].map((runner) => runner.stop()),
+      ...[...agentRunners.entries()].map(([id, runner]) => shutdownStep(`runner[${id}].stop`, () => runner.stop(), () => runner.stopPhase)),
     ]);
 
     for (const result of settled) {

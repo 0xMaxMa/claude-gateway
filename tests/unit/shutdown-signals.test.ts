@@ -1,5 +1,12 @@
 import { EventEmitter } from 'events';
-import { EX_TEMPFAIL, SHUTDOWN_SIGNALS, registerShutdownSignals, requestExitCode } from '../../src/shutdown-signals';
+import {
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  EX_TEMPFAIL,
+  SHUTDOWN_SIGNALS,
+  registerShutdownSignals,
+  requestExitCode,
+  resolveShutdownTimeoutMs,
+} from '../../src/shutdown-signals';
 
 describe('shutdown signal wiring (issue #405)', () => {
   // ── U-SD-405a: the defect itself ───────────────────────────────────────────
@@ -219,5 +226,159 @@ describe('requestExitCode (issue #450)', () => {
     // The already-started teardown must exit with the code it began with (0),
     // not the EX_TEMPFAIL requested after it was already under way.
     expect(exits).toEqual([0]);
+  });
+});
+
+// ── issue #700: a teardown that never settles must still exit ───────────────
+describe('shutdown deadline (issue #700)', () => {
+  beforeEach(() => {
+    // requestExitCode() is module state; an earlier test may leave one pending.
+    requestExitCode(0);
+    jest.useFakeTimers();
+  });
+  afterEach(() => jest.useRealTimers());
+
+  const never = () => new Promise<void>(() => {});
+
+  it('T1: a hung teardown exits 1 once the deadline passes', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    registerShutdownSignals({ run: never, exit: (c) => exits.push(c), target, timeoutMs: 5_000 });
+
+    target.emit('SIGTERM');
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(exits).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(exits).toEqual([1]);
+  });
+
+  it('T1: a hung updater-triggered teardown keeps the requested exit code', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    requestExitCode(EX_TEMPFAIL);
+    registerShutdownSignals({ run: never, exit: (c) => exits.push(c), target, timeoutMs: 5_000 });
+
+    target.emit('SIGTERM');
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(exits).toEqual([EX_TEMPFAIL]);
+  });
+
+  it('T1: the default deadline applies when no timeoutMs is passed', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    registerShutdownSignals({ run: never, exit: (c) => exits.push(c), target });
+
+    target.emit('SIGTERM');
+    await jest.advanceTimersByTimeAsync(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    expect(exits).toEqual([1]);
+  });
+
+  it('T2: a clean teardown exits once and the cleared deadline never fires', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    const timedOut = jest.fn();
+    registerShutdownSignals({
+      run: async () => {},
+      exit: (c) => exits.push(c),
+      target,
+      timeoutMs: 5_000,
+      onTimeout: timedOut,
+    });
+
+    target.emit('SIGTERM');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(exits).toEqual([0]);
+    expect(jest.getTimerCount()).toBe(0);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(exits).toEqual([0]);
+    expect(timedOut).not.toHaveBeenCalled();
+  });
+
+  it('T4: onTimeout (straggler kill) runs before exit', async () => {
+    const target = new EventEmitter();
+    const order: string[] = [];
+    registerShutdownSignals({
+      run: never,
+      exit: () => order.push('exit'),
+      onTimeout: () => order.push('kill-stragglers'),
+      target,
+      timeoutMs: 5_000,
+    });
+
+    target.emit('SIGTERM');
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(order).toEqual(['kill-stragglers', 'exit']);
+  });
+
+  it('a throwing onTimeout still exits', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    const errors: unknown[] = [];
+    registerShutdownSignals({
+      run: never,
+      exit: (c) => exits.push(c),
+      onError: (e) => errors.push(e),
+      onTimeout: () => { throw new Error('kill failed'); },
+      target,
+      timeoutMs: 5_000,
+    });
+
+    target.emit('SIGTERM');
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(exits).toEqual([1]);
+    expect((errors[0] as Error).message).toBe('kill failed');
+  });
+
+  it('B9: a teardown settling after the deadline does not exit a second time', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    let release!: () => void;
+    registerShutdownSignals({
+      run: () => new Promise<void>((r) => { release = r; }),
+      exit: (c) => exits.push(c),
+      target,
+      timeoutMs: 1_000,
+    });
+
+    target.emit('SIGTERM');
+    target.emit('SIGHUP');
+    await jest.advanceTimersByTimeAsync(1_000);
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(exits).toEqual([1]);
+  });
+
+  it('the shutdown returned to crash handlers is bounded too', async () => {
+    const target = new EventEmitter();
+    const exits: number[] = [];
+    const shutdown = registerShutdownSignals({ run: never, exit: (c) => exits.push(c), target, timeoutMs: 5_000 });
+
+    void shutdown('uncaughtException');
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(exits).toEqual([1]);
+  });
+});
+
+describe('resolveShutdownTimeoutMs (issue #700, T3)', () => {
+  it.each<[string | undefined, number]>([
+    [undefined, DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['   ', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['abc', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['0', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['-5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['1.5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['999', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['1e5', DEFAULT_SHUTDOWN_TIMEOUT_MS],
+    ['1000', 1_000],
+    [' 30000 ', 30_000],
+    ['99999999999', 2 ** 31 - 1],
+  ])('%p -> %p', (raw, expected) => {
+    expect(resolveShutdownTimeoutMs(raw)).toBe(expected);
+  });
+
+  it('defaults below systemd TimeoutStopSec (90 s)', () => {
+    expect(DEFAULT_SHUTDOWN_TIMEOUT_MS).toBe(60_000);
+    expect(DEFAULT_SHUTDOWN_TIMEOUT_MS).toBeLessThan(90_000);
   });
 });
