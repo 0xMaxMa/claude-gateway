@@ -1873,10 +1873,12 @@ export class AgentOrchestrationRuntime {
       // communicated (often in the turn that raced this notification), so publishing nothing
       // is the correct outcome, not an unreadable reply. Decided only from the structured
       // payload: an empty display_text with an explicit notify_user:false, or a reply object
-      // that says nothing. A non-empty display_text streams live and cannot be withdrawn, so it
-      // is published as usual. Control steps keep #629's contract (silent only when a command backs it).
-      const reportSilent = Boolean(active.notification && !review && !controlStepTasks.length && !response.interrupted &&
-        !failedTaskActions && parsed.outcome === 'empty_display' && (parsed.notifyUser === false || isEmptyReply(response.text)));
+      // that says nothing. Text that already streamed live (a non-empty display_text, or prose
+      // around the payload) cannot be withdrawn, so it is published as usual. Control steps
+      // keep #629's contract (silent only when a command backs it).
+      const reportSilent = Boolean(active.notification && !questionReview && !review && !controlStepTasks.length && !response.interrupted &&
+        !failedTaskActions && !streamedDisplay.trim() && parsed.outcome === 'empty_display' &&
+        (parsed.notifyUser === false || isEmptyReply(response.text)));
       const surfaces = review ?? { display: speechEnabled ? stripAudioTags(parsed.display) : parsed.display, spoken: speechEnabled ? parsed.spoken : '' };
       // No silent failures. A plain-text reply loses nothing (the fallback IS the reply), so
       // an ordinary turn that answered in prose is still not an anomaly; but a turn that DID

@@ -13,8 +13,8 @@ import {UNREADABLE_DISPLAY_NOTICE} from '../../../src/orchestration/speech';
 // #704: an automatic task-report turn that declares nothing new must publish nothing,
 // instead of the "could not produce a readable reply" notice in chat and voice.
 type Case = {
-  name: string; reply: string; turn?: 'notification' | 'user'; mixed?: boolean;
-  expected: string; silent: boolean; schemaCode?: string;
+  name: string; reply: string; turn?: 'notification' | 'user' | 'question-review'; mixed?: boolean;
+  expected: string; silent: boolean; schemaCode?: string; noReportEvent?: boolean;
 };
 const cases: Case[] = [
   // Real payloads from the reported occurrences.
@@ -29,10 +29,13 @@ const cases: Case[] = [
   {name:'empty reply with an unknown key stays loud',reply:'{"display_text":"","extra":1}',expected:UNREADABLE_DISPLAY_NOTICE,silent:false,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
   {name:'notify_user true report is published',reply:'{"notify_user":true,"display_text":"Build finished.","follow_up":"asks_user"}',expected:'Build finished.',silent:false},
   {name:'wording alone never silences',reply:'{"display_text":"Nothing new to report."}',expected:'Nothing new to report.',silent:false},
+  {name:'prose streamed before the payload is published',reply:'Already covered above.\n{"display_text":"","notify_user":false}',expected:'Already covered above.',silent:false,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
+  // A question review is silent by design and is no longer recorded as a schema failure (AC14).
+  {name:'question review silence is not a schema failure',reply:'{"display_text":""}',turn:'question-review',expected:'',silent:true,noReportEvent:true},
   {name:'user turn keeps today\'s behaviour',reply:'{"display_text":"","notify_user":false}',turn:'user',expected:UNREADABLE_DISPLAY_NOTICE,silent:false,schemaCode:'RESPONSE_DISPLAY_EMPTY'},
 ];
 
-test.each(cases)('task-report silence: $name', async ({reply,turn='notification',mixed,expected,silent,schemaCode}) => {
+test.each(cases)('task-report silence: $name', async ({reply,turn='notification',mixed,expected,silent,schemaCode,noReportEvent}) => {
   const root=mkdtempSync(join(tmpdir(),'report-silence-')),dir=join(root,'a'),workspace=join(dir,'workspace');
   mkdirSync(workspace,{recursive:true});writeFileSync(join(workspace,'CLAUDE.md'),'Identity');
   const agent={id:'a',description:'fixture',env:'',workspace,claude:{model:'fixture',extraFlags:[]}} as AgentConfig;
@@ -68,7 +71,7 @@ test.each(cases)('task-report silence: $name', async ({reply,turn='notification'
     runtime.store.run("UPDATE notifications SET status='pending',decision_id=NULL");
     const notification=runtime.store.get('SELECT id FROM notifications WHERE task_id=? ORDER BY task_state_version DESC LIMIT 1',done.taskId)!;
     const heard=jest.fn(),seen=jest.fn(),unsubscribe=runtime.subscribeVoiceResults(sid,'owner',heard);
-    const result=await runtime.send({scope,text:'Report the task result',storeUserMessage:turn==='user',...(turn==='notification'?{ingressKey:'notification:'+notification.id}:{})},{execute:false,writeMemory:false},{timeoutMs:3000,onText:seen});
+    const result=await runtime.send({scope,text:'Report the task result',storeUserMessage:turn==='user',...(turn==='notification'?{ingressKey:'notification:'+notification.id}:turn==='question-review'?{ingressKey:'question-review:'+conversationId+':1'}:{})},{execute:false,writeMemory:false},{timeoutMs:3000,onText:seen});
     unsubscribe();
     expect(inferenceCalls).toBe(1);
     expect(result).toBe(expected);
@@ -81,6 +84,7 @@ test.each(cases)('task-report silence: $name', async ({reply,turn='notification'
       expect(seen).not.toHaveBeenCalled();
       expect(heard).not.toHaveBeenCalled();
       expect(runtime.store.all('SELECT response_id FROM response_speech WHERE response_id=?',response.id)).toHaveLength(0);
+      if(noReportEvent){expect(events('response.report_silent')).toHaveLength(0);return;}
       expect(runtime.store.all("SELECT id FROM notifications WHERE status!='handled'")).toHaveLength(0);
       const [event]=events('response.report_silent');
       expect(event).toMatchObject({responseId:response.id,tasks:expect.arrayContaining([expect.objectContaining({taskId:done.taskId})])});
