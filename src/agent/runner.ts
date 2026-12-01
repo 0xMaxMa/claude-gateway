@@ -4313,8 +4313,8 @@ export class AgentRunner extends EventEmitter {
     if(telegramChanged||discordChanged){
       this.receiverReload=this.receiverReload.then(async()=>{
         if(this.stopping)return;
-        if(telegramChanged){const old=this.receiver;this.receiver=null;await old?.stop();if(!this.stopping)this.startTelegramReceiver();}
-        if(discordChanged){const old=this.discordReceiver;this.discordReceiver=null;await old?.stop();if(!this.stopping)this.startDiscordReceiver();}
+        if(telegramChanged){const old=this.receiver;this.receiver=null;await this.retireReceiver(old);if(!this.stopping)this.startTelegramReceiver();}
+        if(discordChanged){const old=this.discordReceiver;this.discordReceiver=null;await this.retireReceiver(old);if(!this.stopping)this.startDiscordReceiver();}
       }).catch(error=>this.logger.error('Channel configuration refresh failed',{error:String(error)}));
     }
     if(changed('line')){this.stopLineReply();this.startLineReply();}
@@ -4711,7 +4711,7 @@ export class AgentRunner extends EventEmitter {
     // Hot-remove is a config-change response, not a shutdown: detach immediately
     // and let teardown finish in the background rather than blocking the caller
     // for the SIGKILL grace period. stop() never rejects.
-    void this.receiver.stop();
+    void this.retireReceiver(this.receiver);
     this.receiver = null;
     this.logger.info('TelegramReceiver stopped', { agentId: this.agentConfig.id });
   }
@@ -4735,7 +4735,7 @@ export class AgentRunner extends EventEmitter {
     // Hot-remove is a config-change response, not a shutdown: detach immediately
     // and let teardown finish in the background rather than blocking the caller
     // for the SIGKILL grace period. stop() never rejects.
-    void this.discordReceiver.stop();
+    void this.retireReceiver(this.discordReceiver);
     this.discordReceiver = null;
     this.logger.info('DiscordReceiver stopped', { agentId: this.agentConfig.id });
   }
@@ -4749,10 +4749,22 @@ export class AgentRunner extends EventEmitter {
    */
   stopPhase: string | null = null;
 
-  /** Shutdown-deadline escape hatch: SIGKILL live receiver children now. */
+  /** Receivers detached from this runner whose stop() has not settled yet. */
+  private readonly retiringReceivers = new Set<TelegramReceiver | DiscordReceiver>();
+
+  /**
+   * Stop a receiver the caller has already detached, keeping it reachable by
+   * forceKillReceivers() until its own SIGKILL escalation has run. stop() never rejects.
+   */
+  private retireReceiver(receiver: TelegramReceiver | DiscordReceiver | null | undefined): Promise<void> {
+    if (!receiver) return Promise.resolve();
+    this.retiringReceivers.add(receiver);
+    return receiver.stop().finally(() => this.retiringReceivers.delete(receiver));
+  }
+
+  /** Shutdown-deadline escape hatch: SIGKILL live receiver children now, detached ones included. */
   forceKillReceivers(): void {
-    this.receiver?.kill();
-    this.discordReceiver?.kill();
+    for (const receiver of [this.receiver, this.discordReceiver, ...this.retiringReceivers]) receiver?.kill();
   }
 
   async stop(preserveConfigurationWatchers = false): Promise<void> {

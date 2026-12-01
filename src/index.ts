@@ -730,7 +730,7 @@ async function main(): Promise<void> {
   const shutdownStep = shutdownSteps.run;
   const rawShutdownTimeout = process.env.GATEWAY_SHUTDOWN_TIMEOUT_MS;
   const shutdownTimeoutMs = resolveShutdownTimeoutMs(rawShutdownTimeout);
-  if (rawShutdownTimeout !== undefined && rawShutdownTimeout.trim() !== String(shutdownTimeoutMs)) {
+  if (rawShutdownTimeout !== undefined && Number(rawShutdownTimeout.trim()) !== shutdownTimeoutMs) {
     console.warn(
       `[gateway] GATEWAY_SHUTDOWN_TIMEOUT_MS=${JSON.stringify(rawShutdownTimeout)} is not an integer ` +
         `>= ${MIN_SHUTDOWN_TIMEOUT_MS} ms (or exceeds the timer maximum); using ${shutdownTimeoutMs} ms.`,

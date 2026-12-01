@@ -13,8 +13,6 @@ const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); s
   stdio: 'ignore',
 });
 
-process.stdout.write(`CHILD ${child.pid}\n`);
-
 registerShutdownSignals({
   run: (signal) => {
     process.stdout.write(`SHUTDOWN ${signal}\n`);
@@ -28,5 +26,8 @@ registerShutdownSignals({
     child.kill('SIGKILL');
   },
 });
+
+// Only after the handler is installed: the test sends SIGTERM as soon as it sees this.
+process.stdout.write(`CHILD ${child.pid}\n`);
 
 setInterval(() => {}, 1000);
