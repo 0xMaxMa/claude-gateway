@@ -32,6 +32,8 @@ const providerCodes: Record<string, Category> = {
   invalid_api_key: 'authentication', unauthenticated: 'authentication', permission_denied: 'permission',
   unsupported_language: 'language', language_not_supported: 'language',
   model_not_found: 'model', voice_not_found: 'model', model_not_supported: 'model',
+  // ElevenLabs: a professional voice not fine-tuned for the requested model (getpod#3476).
+  voice_not_fine_tuned: 'model',
 };
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
