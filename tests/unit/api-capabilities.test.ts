@@ -57,6 +57,7 @@ describe('GET /api/v1/capabilities', () => {
         git: expect.any(Array),
         sessions: expect.any(Array),
         processes: expect.any(Array),
+        knowledge: ['memory', 'shared_kb'],
       },
     });
     expect(res.body.version.length).toBeGreaterThan(0);

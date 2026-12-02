@@ -51,6 +51,35 @@ export interface LifecycleRow {
   importance: number | null;
 }
 
+/**
+ * Keyword search over chunk text (FTS5 BM25, implicit AND). Query tokens are
+ * quoted so punctuation can't inject FTS syntax. Shared by `ArchiveDB.search`
+ * and the read-only `ArchiveDB.searchReadOnly`.
+ */
+function runFtsSearch(db: DatabaseSync, query: string, limit: number): ArchiveChunkRow[] {
+  const match = query
+    .split(/[^\p{L}\p{N}_]+/u)
+    .filter(Boolean)
+    .map((t) => `"${t.replace(/"/g, '""')}"`)
+    .join(' ');
+  if (!match) return [];
+  const rows = db
+    .prepare(
+      `SELECT c.id, c.path, c.start_line, c.end_line, c.text, c.updated_at
+       FROM kb_chunks_fts f JOIN kb_chunks c ON c.rowid_id = f.rowid
+       WHERE kb_chunks_fts MATCH ? ORDER BY bm25(kb_chunks_fts) LIMIT ?`,
+    )
+    .all(match, limit) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: r.id as string,
+    path: r.path as string,
+    startLine: r.start_line as number,
+    endLine: r.end_line as number,
+    text: r.text as string,
+    updatedAt: r.updated_at as number,
+  }));
+}
+
 export class ArchiveDB {
   private readonly db: DatabaseSync;
   private readonly dbPath: string;
@@ -546,27 +575,31 @@ export class ArchiveDB {
    * first. Query tokens are quoted so punctuation can't inject FTS syntax.
    */
   search(query: string, limit = 10): ArchiveChunkRow[] {
-    const match = query
-      .split(/[^\p{L}\p{N}_]+/u)
-      .filter(Boolean)
-      .map((t) => `"${t.replace(/"/g, '""')}"`)
-      .join(' ');
-    if (!match) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT c.id, c.path, c.start_line, c.end_line, c.text, c.updated_at
-         FROM kb_chunks_fts f JOIN kb_chunks c ON c.rowid_id = f.rowid
-         WHERE kb_chunks_fts MATCH ? ORDER BY bm25(kb_chunks_fts) LIMIT ?`,
-      )
-      .all(match, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: r.id as string,
-      path: r.path as string,
-      startLine: r.start_line as number,
-      endLine: r.end_line as number,
-      text: r.text as string,
-      updatedAt: r.updated_at as number,
-    }));
+    return runFtsSearch(this.db, query, limit);
+  }
+
+  /**
+   * The same AND-match BM25 search as `search()`, against a kb.sqlite file via a
+   * short-lived READ-ONLY connection: for the HTTP read path (the knowledge
+   * REST routes), where a cached writable handle is the #277 anti-pattern. Never
+   * creates the file, its WAL/-shm sidecars or the schema; a missing, locked or
+   * corrupt index degrades to [] so the caller can fall back to a file scan.
+   */
+  static searchReadOnly(dbPath: string, query: string, limit = 10): ArchiveChunkRow[] {
+    if (!fs.existsSync(dbPath)) return [];
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      return runFtsSearch(db, query, limit);
+    } catch {
+      return [];
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        /* best-effort */
+      }
+    }
   }
 
   /**

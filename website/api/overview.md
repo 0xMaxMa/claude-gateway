@@ -155,6 +155,7 @@ Admin key only. See [Processes](/api/processes).
 | `GET` | `/api/v1/agents/:agentId/skills/:name` | Key | Get a single skill's content |
 | `POST` | `/api/v1/agents/:agentId/skills` | Write | Create a new skill |
 | `POST` | `/api/v1/agents/:agentId/skills/install` | Admin | Install a skill from a GitHub/raw URL |
+| `POST` | `/api/v1/agents/:agentId/skills/install-registry` | Admin | Install a skill from skills.sh by id (`owner/repo[/skill]`) |
 | `DELETE` | `/api/v1/agents/:agentId/skills/:name` | Write | Delete a skill |
 | `GET` | `/api/v1/agents/:agentId/skill-metrics` | Key | Skill self-improvement effectiveness rollup |
 | `GET` | `/api/v1/agents/:agentId/memory-metrics` | Key | Two-lane memory metrics: budget hygiene, archive/shared coverage, dreaming ledger, session-drop invariant |
