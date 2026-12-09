@@ -5,10 +5,7 @@ import { geminiConnection, GEMINI_VOICES } from './gemini';
 import { paxaConnection } from './paxalabs-tts';
 import { upstreamVoiceConnection } from './upstream';
 import { createHash } from 'crypto';
-// category is the provider's own voice class where it has one (ElevenLabs:
-// premade / cloned / generated / professional). Auto uses it to prefer voices
-// that work on every model (getpod#3476).
-export interface VoiceChoice { id: string; name: string; gender?: string; supported_model_ids?: string[]; category?: string }
+export interface VoiceChoice { id: string; name: string; gender?: string; supported_model_ids?: string[] }
 type Catalog = { key: () => string; list: (key: string) => Promise<VoiceChoice[]> };
 const gender = (input: unknown): string | undefined => {
   const value = typeof input === 'string' ? input.trim().toLowerCase() : undefined;
@@ -22,9 +19,9 @@ const catalogs: Record<string, Catalog> = {
       const { base, key } = upstreamVoiceConnection('elevenlabs', true);
       const response = await fetch(new URL('voices', base), { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10000), redirect: 'error' });
       if (!response.ok) throw await providerHttpError('VOICE', response);
-      const body = await response.json() as {voices?:Array<{voice_id:string;name:string;category?:string;labels?:{gender?:string}}>};
+      const body = await response.json() as {voices?:Array<{voice_id:string;name:string;labels?:{gender?:string}}>};
       if (!Array.isArray(body.voices)) throw Error('VOICE_CATALOG_UNAVAILABLE');
-      return body.voices.filter(v=>typeof v.voice_id==='string'&&typeof v.name==='string').map(v=>({id:v.voice_id,name:v.name,gender:gender(v.labels?.gender),...(typeof v.category==='string'?{category:v.category}:{})}));
+      return body.voices.filter(v=>typeof v.voice_id==='string'&&typeof v.name==='string').map(v=>({id:v.voice_id,name:v.name,gender:gender(v.labels?.gender)}));
     },
   },
   'upstream:elevenlabs': {
@@ -33,9 +30,9 @@ const catalogs: Record<string, Catalog> = {
       const { base, key } = upstreamVoiceConnection();
       const response = await fetch(new URL('voices', base), { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10000), redirect: 'error' });
       if (!response.ok) throw await providerHttpError('VOICE', response);
-      const body = await response.json() as {voices?:Array<{voice_id:string;name:string;category?:string;labels?:{gender?:string}}>};
+      const body = await response.json() as {voices?:Array<{voice_id:string;name:string;labels?:{gender?:string}}>};
       if (!Array.isArray(body.voices)) throw Error('VOICE_CATALOG_UNAVAILABLE');
-      return body.voices.filter(v=>typeof v.voice_id==='string'&&typeof v.name==='string').map(v=>({id:v.voice_id,name:v.name,gender:gender(v.labels?.gender),...(typeof v.category==='string'?{category:v.category}:{})}));
+      return body.voices.filter(v=>typeof v.voice_id==='string'&&typeof v.name==='string').map(v=>({id:v.voice_id,name:v.name,gender:gender(v.labels?.gender)}));
     },
   },
   elevenlabs: {
@@ -43,9 +40,9 @@ const catalogs: Record<string, Catalog> = {
     list: async key => {
       const response=await fetch('https://api.elevenlabs.io/v1/voices',{headers:{'xi-api-key':key},signal:AbortSignal.timeout(10000)});
       if(!response.ok)throw await providerHttpError('VOICE', response);
-      const body=await response.json() as {voices?:Array<{voice_id:string;name:string;category?:string;labels?:{gender?:string}}>};
+      const body=await response.json() as {voices?:Array<{voice_id:string;name:string;labels?:{gender?:string}}>};
       if(!Array.isArray(body.voices))throw Error('VOICE_CATALOG_UNAVAILABLE');
-      return body.voices.filter(v=>typeof v.voice_id==='string'&&typeof v.name==='string').map(v=>({id:v.voice_id,name:v.name,...(gender(v.labels?.gender)?{gender:gender(v.labels?.gender)}:{}),...(typeof v.category==='string'?{category:v.category}:{})}));
+      return body.voices.filter(v=>typeof v.voice_id==='string'&&typeof v.name==='string').map(v=>({id:v.voice_id,name:v.name,...(gender(v.labels?.gender)?{gender:gender(v.labels?.gender)}:{})}));
     },
   },
   cartesia: {
@@ -148,15 +145,9 @@ export async function resolveVoiceId(config: {provider: string; voiceId: string;
   const allVoices = await voiceChoices(config);
   const model = config.model ? nativeVoiceModel(config.provider,config.model) : undefined;
   const voices = allVoices.filter(v => !v.supported_model_ids || (model && v.supported_model_ids.includes(model)));
-  // Prefer the provider's stock voices when it marks them (ElevenLabs
-  // category 'premade'): they work on every model. A professional voice that
-  // is not fine-tuned for the model is rejected with voice_not_fine_tuned, so
-  // picking one made Auto silently unusable (getpod#3476).
-  const usable = voices.filter(v => v.id.trim());
-  const premade = usable.filter(v => v.category === 'premade');
   // Catalog ordering can change between requests. Sort IDs instead of picking
   // whichever voice the provider happens to return first.
-  const choice = (premade.length ? premade : usable).slice().sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)[0];
+  const choice = voices.filter(v => v.id.trim()).slice().sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)[0];
   if (!choice) throw Error('VOICE_CATALOG_UNAVAILABLE');
   if (automatic.size >= 100) automatic.delete(automatic.keys().next().value!);
   automatic.set(key, choice);

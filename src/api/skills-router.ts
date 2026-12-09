@@ -6,12 +6,6 @@ import { AgentConfig, ApiKey, GatewayConfig } from '../types';
 import { createApiAuthMiddleware, canAccessAgent, canWriteAgent, isAdmin } from './auth';
 import { loadSkills } from '../skills/loader';
 import { extractFrontmatter } from '../skills/parser';
-import {
-  copySkillDir,
-  fetchRegistrySkill,
-  parseRegistrySkillId,
-  RegistryInstallError,
-} from '../skills/registry-install';
 import { computeMemoryMetrics } from '../agent/memory-metrics';
 import type { AgentRunner } from '../agent/runner';
 
@@ -424,111 +418,6 @@ export function createSkillsRouter(
       });
     } catch (err: unknown) {
       res.status(500).json({ error: (err as Error).message });
-    }
-  });
-
-  /**
-   * POST /api/v1/agents/:agentId/skills/install-registry
-   * Install a skill from the skills.sh registry by id (anonymous shallow git clone of the
-   * public GitHub repo). The whole skill directory is installed, not just SKILL.md.
-   * Body: { id, scope?: 'workspace' | 'shared', name?, force? }
-   *   id: `owner/repo[/skill]`, `https://skills.sh/owner/repo[/skill]`, or a github.com
-   *       repo / tree / blob URL.
-   */
-  router.post('/v1/agents/:agentId/skills/install-registry', auth, async (req: Request, res: Response) => {
-    const { agentId } = req.params as { agentId: string };
-    const apiKey = (req as AuthedRequest).apiKey;
-
-    if (!isAdmin(apiKey)) {
-      res.status(403).json({ error: 'Admin key required to install skills from the registry' });
-      return;
-    }
-
-    const config = agentConfigs.get(agentId);
-    if (!config) {
-      res.status(404).json({ error: `Agent '${agentId}' not found` });
-      return;
-    }
-
-    const body = (req.body ?? {}) as { id?: unknown; scope?: unknown; name?: unknown; force?: unknown };
-    if (typeof body.id !== 'string' || !body.id.trim()) {
-      res.status(400).json({ error: 'id is required' });
-      return;
-    }
-    const id = parseRegistrySkillId(body.id);
-    if (!id) {
-      res.status(400).json({
-        error: 'Invalid skill id. Use owner/repo[/skill], a skills.sh URL, or a GitHub repo URL.',
-      });
-      return;
-    }
-
-    const scope = body.scope === 'shared' ? 'shared' : 'workspace';
-    const force = body.force === true;
-    const nameOverride = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : null;
-
-    let fetched: Awaited<ReturnType<typeof fetchRegistrySkill>> | null = null;
-    let staging: string | null = null;
-    try {
-      fetched = await fetchRegistrySkill(id);
-      const fm = fetched.frontmatter;
-      const skillName =
-        nameOverride ??
-        (typeof fm['name'] === 'string' && fm['name'].trim() ? fm['name'].trim() : path.basename(fetched.skillDir));
-
-      const nameErr = validateSkillName(skillName);
-      if (nameErr) {
-        res.status(400).json({ error: `${nameErr} Use the name parameter to install it under another name.` });
-        return;
-      }
-
-      const skillDir = getSkillDir(scope, skillName, config.workspace);
-      if (fs.existsSync(path.join(skillDir, 'SKILL.md')) && !force) {
-        res.status(409).json({ error: `Skill "${skillName}" already exists. Use force: true to overwrite.` });
-        return;
-      }
-
-      // Stage next to the target (same filesystem, dot-prefixed so the loader ignores it),
-      // then swap in, so a failed or capped copy never leaves a half-installed skill.
-      const skillsRoot = path.dirname(skillDir);
-      fs.mkdirSync(skillsRoot, { recursive: true });
-      staging = fs.mkdtempSync(path.join(skillsRoot, `.${skillName}.installing-`));
-      const stats = copySkillDir(fetched.skillDir, path.join(staging, 'skill'));
-      const previous = path.join(staging, 'previous');
-      const hadPrevious = fs.existsSync(skillDir);
-      if (hadPrevious) fs.renameSync(skillDir, previous);
-      try {
-        fs.renameSync(path.join(staging, 'skill'), skillDir);
-      } catch (err) {
-        if (hadPrevious) fs.renameSync(previous, skillDir);
-        throw err;
-      }
-
-      if (agents) await reloadRunnerRegistry(agentId, config, agents);
-      const description = typeof fm['description'] === 'string' ? fm['description'] : '(no description)';
-      res.status(201).json({
-        key: skillName,
-        name: skillName,
-        description,
-        scope,
-        emoji: typeof fm['emoji'] === 'string' ? fm['emoji'] : null,
-        userInvocable: true,
-        modulePrefix: null,
-        content: fetched.content,
-        source_url: fetched.sourceUrl,
-        registry_id: id.canonical,
-        files: stats.files,
-      });
-    } catch (err: unknown) {
-      if (err instanceof RegistryInstallError) {
-        res.status(err.status).json({ error: err.message });
-        return;
-      }
-      console.error(`skills registry install of '${id.canonical}' failed:`, (err as Error).message);
-      res.status(500).json({ error: 'Failed to install skill' });
-    } finally {
-      fetched?.cleanup();
-      if (staging) fs.rmSync(staging, { recursive: true, force: true });
     }
   });
 

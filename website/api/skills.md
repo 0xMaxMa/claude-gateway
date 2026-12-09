@@ -151,55 +151,6 @@ curl -X POST \
 
 ---
 
-## POST /api/v1/agents/:agentId/skills/install-registry {#post-apiv1agentsagentidskillsinstall-registry}
-
-Install a skill from the [skills.sh](https://skills.sh) registry by id. Requires admin key.
-
-skills.sh skills live in public GitHub repos, so no registry token is needed: the gateway
-shallow-clones the repo anonymously (`git clone --depth 1`, default branch, 60s timeout),
-finds the skill's `SKILL.md`, and copies the **whole skill directory** (`scripts/`,
-`references/`, ...) into the scope's skills directory.
-
-**Request body:**
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `id` | Yes | `owner/repo`, `owner/repo/<skill>`, `https://skills.sh/owner/repo[/skill]`, or a `https://github.com/owner/repo[/tree/<ref>/<path>]` URL |
-| `scope` | No | `"workspace"` (default) or `"shared"` |
-| `name` | No | Override skill name (default: frontmatter `name`, then the directory name) |
-| `force` | No | `true` to overwrite an existing skill |
-
-Owner, repo and path segments must match `[A-Za-z0-9_.-]+` (no `..`). The skill is located at
-the repo root, `<path>/`, `skills/<path>/`, or a directory (or frontmatter `name`) matching the
-last segment. A repo with several skills and no skill given returns 400 listing some of them.
-Limits: 200 files, 5MB total, 100KB `SKILL.md`; symlinks that point outside the skill are rejected.
-The ref in a GitHub tree/blob URL is ignored (default branch).
-
-```bash
-curl -X POST \
-  -H "X-Api-Key: admin-key-456" \
-  -H "Content-Type: application/json" \
-  -d '{ "id": "owner/repo/my-skill", "scope": "workspace" }' \
-  http://localhost:10850/api/v1/agents/alfred/skills/install-registry | jq
-```
-
-The response has the same shape as `/skills/install`, plus `registry_id` (canonical id) and
-`files` (files installed); `source_url` points at the skill on GitHub.
-
-**Error responses:**
-
-| Status | When |
-|--------|------|
-| 400 | Missing/invalid id, ambiguous multi-skill repo, invalid SKILL.md or skill name, escaping symlink |
-| 403 | Not an admin key |
-| 404 | Agent, repository (or private repo), or skill not found |
-| 409 | Skill already exists and `force` not set |
-| 413 | Skill exceeds the file-count or size limit |
-| 502 | git clone failed for another reason (network) |
-| 504 | Clone timed out |
-
----
-
 ## DELETE /api/v1/agents/:agentId/skills/:name {#delete-apiv1agentsagentidskillsname}
 
 Delete a skill by name. Requires write access. Use `?scope=shared` (admin only) to delete a shared skill.

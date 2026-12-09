@@ -71,15 +71,6 @@ export type SessionsCapability = (typeof SESSIONS_CAPABILITIES)[number];
 export const PROCESSES_CAPABILITIES = ['list', 'start', 'stop'] as const;
 export type ProcessesCapability = (typeof PROCESSES_CAPABILITIES)[number];
 
-/**
- * Note scopes served by knowledge-router.ts under `/v1/agents/:agentId/...`: `memory` is the agent's own
- * `memory/*.md` notes (`/memory`), `shared_kb` the shared vault the agent uses (`/shared-kb`). Each scope serves
- * list, get, put, delete, graph, search and similar; reads need access to the agent, writes need write access.
- * A given agent can still answer `404 shared_kb_unavailable` when it does not use the shared KB.
- */
-export const KNOWLEDGE_CAPABILITIES = ['memory', 'shared_kb'] as const;
-export type KnowledgeCapability = (typeof KNOWLEDGE_CAPABILITIES)[number];
-
 export interface CapabilitiesResponse {
   /** Gateway version from package.json. Informational — clients should key off `capabilities`, not parse this. */
   version: string;
@@ -89,7 +80,6 @@ export interface CapabilitiesResponse {
     git: GitCapability[];
     sessions: SessionsCapability[];
     processes: ProcessesCapability[];
-    knowledge: KnowledgeCapability[];
   };
   /** Why `files`, `git`, `sessions` and `processes` are empty; absent when the files API is usable. */
   filesUnavailable?: FilesUnavailable;
@@ -122,7 +112,7 @@ export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, con
   const { filesUnavailable, ...tokens } = filesAvailability(config, apiKey);
   return {
     version,
-    capabilities: { cross_channel_message: [...CROSS_CHANNEL_MESSAGE_CHANNELS], ...tokens, knowledge: [...KNOWLEDGE_CAPABILITIES] },
+    capabilities: { cross_channel_message: [...CROSS_CHANNEL_MESSAGE_CHANNELS], ...tokens },
     ...(filesUnavailable ? { filesUnavailable } : {}),
     ...(!filesUnavailable && filesRoot ? { filesRoot } : {}),
   };

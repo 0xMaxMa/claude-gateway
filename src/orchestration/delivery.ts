@@ -4,7 +4,6 @@ import { MANAGED_VOICE_QUOTA_EXHAUSTED } from '../voice/managed-quota';
 import { resolveTelegramReplyFormat } from '../telegram/markdown';
 import { chunkText, htmlToPlain } from '../telegram/chunks';
 import { orderLineRequest } from '../shared/line-request-order';
-import { toSlackMrkdwn } from '../slack/mrkdwn';
 import { sendChannelSpeech } from './channel-speech';
 import { SpeechDelivery } from './telegram-speech';
 import { randomUUID } from 'crypto';
@@ -50,13 +49,8 @@ export function channelSender(config: AgentConfig | (() => AgentConfig), request
         ...(controls?.length ? {quickReply: {items: controls.map(control => ({type: 'action', action: {type: 'postback', label: control.label.slice(0, 20), data: control.data}}))}} : {}) }] };
     } else if (source === 'slack' && agent.slack?.botToken) {
       url = 'https://slack.com/api/chat.postMessage'; headers.Authorization = `Bearer ${agent.slack.botToken}`;
-      // Agent replies (no explicit textFormat) are standard Markdown; Slack
-      // renders mrkdwn (getpod#3500). An explicit 'text'/'HTML' body is sent
-      // exactly as before.
-      const slackMarkdown = !textFormat;
-      const slackText = slackMarkdown ? toSlackMrkdwn(text) : text;
-      body = { channel: chat, text: slackText, ...(thread ? { thread_ts: thread } : {}), unfurl_links: false, unfurl_media: false,
-        ...(controls?.length ? {...(slackMarkdown ? {} : {mrkdwn: false}), blocks: [{type: 'section', text: {type: slackMarkdown ? 'mrkdwn' : 'plain_text', text: slackText}}, {type: 'actions',
+      body = { channel: chat, text, ...(thread ? { thread_ts: thread } : {}), unfurl_links: false, unfurl_media: false,
+        ...(controls?.length ? {mrkdwn: false, blocks: [{type: 'section', text: {type: 'plain_text', text}}, {type: 'actions',
           elements: controls.map(control => ({type: 'button', text: {type: 'plain_text', text: control.label.slice(0, 75)}, action_id: control.data, value: control.data}))}]} : {}) };
     } else if (source === 'whatsapp_cloud' && agent.whatsapp_cloud?.accessToken && agent.whatsapp_cloud.phoneNumberId) {
       url = `https://graph.facebook.com/v20.0/${encodeURIComponent(agent.whatsapp_cloud.phoneNumberId)}/messages`;

@@ -40,7 +40,6 @@ import { TelegramReceiver } from '../telegram/receiver';
 import { DiscordReceiver } from '../discord/receiver';
 import { LineReplyManager } from './line-reply-manager';
 import { SlackClient } from '../api/slack-client';
-import { toSlackMrkdwn } from '../slack/mrkdwn';
 import { WhatsAppCloudClient } from '../api/whatsapp-cloud-client';
 import { WhatsAppManager, type WhatsAppStatus } from '../whatsapp/manager';
 import { DEFAULT_WHATSAPP_ACCOUNT_ID, resolveWhatsAppAccounts } from '../config/whatsapp-accounts';
@@ -297,11 +296,6 @@ export class AgentRunner extends EventEmitter {
   // cleared when a top-level message arrives so a later fallback doesn't leak
   // into a stale thread.
   private readonly slackThreadTs = new Map<string, string>();
-  // Slack only: ts of the latest inbound message per chat — the one the webhook
-  // router put the ⏳ ack reaction on (getpod#3499). The slack_reply tool clears
-  // it itself; replies that go out through writeAutoForward (the no-tool-call
-  // fallback, command replies, error notices) clear it here once they post.
-  private readonly slackAckTs = new Map<string, string>();
   private receiver: TelegramReceiver | null = null;
   private discordReceiver: DiscordReceiver | null = null;
   private discordCommandConfig = '';
@@ -1210,8 +1204,6 @@ export class AgentRunner extends EventEmitter {
             const threadTs = meta['thread_ts'];
             if (threadTs) this.slackThreadTs.set(chatId, threadTs);
             else this.slackThreadTs.delete(chatId);
-            const ackTs = meta['message_id'];
-            if (ackTs) this.slackAckTs.set(chatId, ackTs);
           }
 
           // WhatsApp: remember which linked number this chat last came in on,
@@ -4057,17 +4049,7 @@ export class AgentRunner extends EventEmitter {
         // Reply in-thread when the last inbound message was threaded (mirrors
         // the slack_reply tool's thread_id behavior); top-level otherwise.
         const threadTs = this.slackThreadTs.get(chatId);
-        const outbound = this.slackOutbound;
-        // Agents write standard Markdown; Slack needs mrkdwn (getpod#3500).
-        void outbound.postMessage(chatId, toSlackMrkdwn(text), threadTs).then((sent) => {
-          // The reply is visible: clear the ⏳ the webhook added on receipt
-          // (getpod#3499). Best-effort, like the slack_reply tool's removal.
-          const ackTs = this.slackAckTs.get(chatId);
-          if (sent.ok && ackTs) {
-            this.slackAckTs.delete(chatId);
-            void outbound.removeReaction(chatId, ackTs).catch(() => {});
-          }
-        }).catch((err: unknown) => {
+        void this.slackOutbound.postMessage(chatId, text, threadTs).catch((err: unknown) => {
           this.logger.warn('Slack auto-forward failed', {
             chatId,
             error: err instanceof Error ? err.message : String(err),

@@ -35,15 +35,9 @@ export {
   readSharedNote,
   deleteSharedNoteFile,
   MAX_SHARED_NOTE_SIZE,
-  contentLossPercent,
 } from './shared-writer';
 export { makeSharedPromoter, mergeIntoNote } from './shared-promote';
-export {
-  findSimilarSharedNotes,
-  buildSeedText,
-  containmentScore,
-  MIN_RELATED_CONTAINMENT,
-} from './shared-dedup';
+export { findSimilarSharedNotes } from './shared-dedup';
 export type { SimilarSharedNote } from './shared-dedup';
 export { runSharedStalenessGc, retireSharedNote, STALE_NOTE_PREFIX } from './shared-staleness';
 export type { SharedStalenessResult } from './shared-staleness';

@@ -100,23 +100,3 @@ export function writeSharedNote(cfg: ResolvedKnowledgeSharedCfg, name: string, c
   }
   return target;
 }
-
-/**
- * Percentage (0-100) of `oldContent`'s non-blank lines that do NOT appear
- * verbatim anywhere in `newContent` — `memory_shared_update`'s guard against
- * an agent blindly clobbering a note instead of editing it, also surfaced as a
- * non-blocking warning by the REST note editor (api/knowledge-router.ts). The
- * Bun-side MCP tools re-export this from dist (archive-writer.ts), so both
- * runtimes share one implementation. Deliberately a
- * blunt line-membership check (not a real diff/LCS): cheap, deterministic,
- * and good enough to flag "this update discards most of what was here",
- * which is all the guard needs to do. 0 old lines counts as 0% lost (nothing
- * to lose) rather than dividing by zero.
- */
-export function contentLossPercent(oldContent: string, newContent: string): number {
-  const oldLines = oldContent.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (oldLines.length === 0) return 0;
-  const newLineSet = new Set(newContent.split('\n').map((l) => l.trim()));
-  const lost = oldLines.filter((l) => !newLineSet.has(l)).length;
-  return Math.round((lost / oldLines.length) * 100);
-}
