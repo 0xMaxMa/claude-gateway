@@ -75,3 +75,24 @@ test('a stalled catalog is requested once and its timeout is reused briefly', as
   expect(fetcher).toHaveBeenCalledTimes(2);
  } finally { jest.useRealTimers(); fetcher.mockRestore(); if(old===undefined)delete process.env.ELEVENLABS_API_KEY;else process.env.ELEVENLABS_API_KEY=old; }
 });
+
+test('Auto prefers premade ElevenLabs voices over a smaller-ID professional voice (getpod#3476)', async () => {
+ const old=process.env.ELEVENLABS_API_KEY;process.env.ELEVENLABS_API_KEY='auto-premade-test';
+ const fetcher=jest.spyOn(global,'fetch').mockResolvedValue({ok:true,json:async()=>({voices:[
+  {voice_id:'7XW5JhaNn90bnFojQ5DA',name:'Mali - Natural & Clear Thai Voice',category:'professional'},
+  {voice_id:'pNInz6obpgDQGcFmaJgB',name:'Adam',category:'premade'},
+  {voice_id:'EXAVITQu4vr4xnSDxMaL',name:'Sarah',category:'premade'},
+ ]})} as Response);
+ try {
+  expect(await resolveVoiceId({provider:'elevenlabs',voiceId:''})).toBe('EXAVITQu4vr4xnSDxMaL');
+  const listed=await voiceChoices({provider:'elevenlabs',voiceId:''});
+  expect(listed.find(v=>v.id==='7XW5JhaNn90bnFojQ5DA')?.category).toBe('professional');
+ } finally { fetcher.mockRestore(); if(old===undefined)delete process.env.ELEVENLABS_API_KEY;else process.env.ELEVENLABS_API_KEY=old; }
+});
+
+test('Auto keeps the smallest-ID rule when the catalog has no premade voices', async () => {
+ const old=process.env.ELEVENLABS_API_KEY;process.env.ELEVENLABS_API_KEY='auto-no-premade-test';
+ const fetcher=jest.spyOn(global,'fetch').mockResolvedValue({ok:true,json:async()=>({voices:[{voice_id:'b',name:'B',category:'cloned'},{voice_id:'a',name:'A'}]})} as Response);
+ try { expect(await resolveVoiceId({provider:'elevenlabs',voiceId:''})).toBe('a'); }
+ finally { fetcher.mockRestore(); if(old===undefined)delete process.env.ELEVENLABS_API_KEY;else process.env.ELEVENLABS_API_KEY=old; }
+});
