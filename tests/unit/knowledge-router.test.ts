@@ -307,6 +307,31 @@ describe('graph / search / similar', () => {
     expect(shared.body.edges).toEqual([{ source: 'one.md', target: 'two.md' }]);
   });
 
+  it('graph: node titles match the list (frontmatter title, else first heading, else stem)', async () => {
+    fs.writeFileSync(path.join(memDir, 'deploy-checklist.md'), '# Deploy checklist\n\nRun the gate. See [[fm-note]]');
+    fs.writeFileSync(path.join(memDir, 'fm-note.md'), '---\ntitle: From frontmatter\n---\n# Ignored heading\nbody');
+    fs.writeFileSync(path.join(memDir, 'plain.md'), 'no heading at all');
+    const api = buildApp();
+
+    const list = await api.get(`/api/v1/agents/${AGENT}/memory`).set(bearer(READ_KEY));
+    const graph = await api.get(`/api/v1/agents/${AGENT}/memory/graph`).set(bearer(READ_KEY));
+    expect(graph.status).toBe(200);
+    const listTitles = Object.fromEntries(list.body.notes.map((n: { id: string; title: string }) => [n.id, n.title]));
+    const nodes = Object.fromEntries(
+      graph.body.nodes.map((n: { id: string; title: string; excerpt: string | null }) => [n.id, n]),
+    );
+    expect(listTitles).toEqual({
+      'deploy-checklist.md': 'Deploy checklist',
+      'fm-note.md': 'From frontmatter',
+      'plain.md': 'plain',
+    });
+    for (const id of Object.keys(listTitles)) expect(nodes[id].title).toBe(listTitles[id]);
+    // The heading the title came from isn't repeated at the head of the excerpt.
+    expect(nodes['deploy-checklist.md'].excerpt).toBe('Run the gate. See fm-note');
+    expect(nodes['plain.md'].excerpt).toBe('no heading at all');
+    expect(graph.body.edges).toEqual([{ source: 'deploy-checklist.md', target: 'fm-note.md' }]);
+  });
+
   it('search: finds unindexed notes by file scan', async () => {
     fs.writeFileSync(path.join(memDir, 'cloudflare.md'), '# DNS\nThe Cloudflare zone audit found stale records');
     fs.writeFileSync(path.join(memDir, 'other.md'), '# Other\nnothing here');

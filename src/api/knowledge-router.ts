@@ -287,7 +287,21 @@ export function findSimilarNotes(
 /** Graph limited to the flat notes this API can open (ids == node ids). */
 function noteGraph(dir: string, now: number): GraphModel {
   const model = buildGraphModel(dir, now);
-  const nodes = model.nodes.filter((n) => !validateNoteId(n.id));
+  // buildGraphModel titles a page by its frontmatter title, else its file stem. The
+  // list/get/search routes fall back to the first `# ` heading instead (titleOf), so
+  // the same note read "Deploy checklist" in the list and "deploy-checklist" in the
+  // graph. Use the route title here too; drop it from the head of the excerpt so a
+  // node tooltip ("title\n\nexcerpt") doesn't repeat it.
+  const titles = new Map(loadNotes(dir).map((n) => [n.id, n.title]));
+  const nodes = model.nodes
+    .filter((n) => !validateNoteId(n.id))
+    .map((n) => {
+      const title = titles.get(n.id);
+      if (title === undefined || title === n.title) return n;
+      let excerpt = n.excerpt;
+      if (excerpt?.startsWith(title)) excerpt = excerpt.slice(title.length).trimStart() || null;
+      return { ...n, title, excerpt };
+    });
   const ids = new Set(nodes.map((n) => n.id));
   return { nodes, edges: model.edges.filter((e) => ids.has(e.source) && ids.has(e.target)) };
 }
