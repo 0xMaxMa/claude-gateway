@@ -5,6 +5,7 @@ import { AppsRegistry, AppEntry } from '../apps/registry';
 import { AppInstaller } from '../apps/installer';
 import { RegistryClient } from '../apps/registry-client';
 import { assertValidHostPort } from '../apps/compose-generator';
+import { AppRuntimeStats } from '../apps/runtime-stats';
 
 type AuthedRequest = Request & { apiKey: ApiKey };
 
@@ -93,6 +94,10 @@ export function createAppsRouter(
   installer: AppInstaller,
   registryClient: RegistryClient,
   apiKeys: ApiKey[],
+  stats: AppRuntimeStats = new AppRuntimeStats({
+    list: () => registry.list(),
+    isRestoring: (name) => installer.isRestoring(name),
+  }),
 ): Router {
   const router = Router();
 
@@ -229,6 +234,32 @@ export function createAppsRouter(
       return;
     }
     res.json(job);
+  });
+
+  // ── Runtime stats (read-only, any authenticated key; issue #683) ───────────
+  // Registered before `/v1/apps/:name` so `stats` is never read as an app name.
+
+  /** GET /api/v1/apps/stats — per-container stats, health and uptime for every installed app */
+  router.get('/v1/apps/stats', async (_req: Request, res: Response) => {
+    try {
+      res.json(await stats.all());
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  /** GET /api/v1/apps/:name/stats — the same entry for one app */
+  router.get('/v1/apps/:name/stats', async (req: Request, res: Response) => {
+    try {
+      const entry = await stats.one(req.params.name);
+      if (!entry) {
+        res.status(404).json({ error: `App "${req.params.name}" not found` });
+        return;
+      }
+      res.json(entry);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   /** GET /api/v1/apps/:name — app info + status */
