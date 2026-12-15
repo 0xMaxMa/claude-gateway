@@ -1,5 +1,5 @@
 import { redactLine } from '../cli/redact';
-import { DockerRun, defaultDockerRun } from './docker-run';
+import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
 
 /**
  * Bounded, redacted tail of one installed app's container log, for the GetPod
@@ -132,7 +132,7 @@ export class ContainerLogs {
   constructor(private readonly run: DockerRun = defaultDockerRun) {}
 
   private async containers(app: string): Promise<AppContainer[]> {
-    let res;
+    let res: DockerRunResult;
     try {
       res = await this.run(
         ['ps', '-a', '--no-trunc', '--filter', `label=${PROJECT_LABEL}=${app}`, '--format', `{{.ID}}\t{{.Label "${SERVICE_LABEL}"}}`],
@@ -177,7 +177,7 @@ export class ContainerLogs {
     const args = ['logs', '--timestamps', '--tail', String(query.tail)];
     if (query.since) args.push('--since', query.since);
     args.push(target.id);
-    let res;
+    let res: DockerRunResult;
     try {
       res = await this.run(args, { timeoutMs: DOCKER_TIMEOUT_MS, maxBytes: DOCKER_LOGS_MAX_BYTES });
     } catch {

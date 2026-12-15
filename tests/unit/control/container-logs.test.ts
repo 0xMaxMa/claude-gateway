@@ -151,7 +151,10 @@ describe('ContainerLogs.tail', () => {
 });
 
 describe('GET /api/v1/apps/:name/logs', () => {
-  const entry = (name: string) => ({ name, status: 'running' } as AppEntry);
+  const entry = (name: string): AppEntry => ({
+    name, version: '1.0.0', commit: 'a'.repeat(40), githubUrl: `https://github.com/example/${name}`, installPath: `/apps/${name}`,
+    ports: [], sockets: {}, status: 'running', source: 'registry', installedAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+  });
   function router(logs: ContainerLogs) {
     const registry = { list: async () => [entry('n8n')], get: async (n: string) => (n === 'n8n' ? entry('n8n') : undefined) };
     const installer = { isRestoring: () => false, getRestoreFailure: () => undefined, reconcileStatus: async (e: AppEntry) => e };

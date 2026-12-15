@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { promises as fs } from 'fs';
+import type { FileHandle } from 'fs/promises';
 import * as path from 'path';
 import { ApiKey } from '../types';
 import { ADMIN_KEY_REQUIRED, createApiAuthMiddleware, isAdmin } from './auth';
@@ -156,7 +157,7 @@ interface BackLine { text: string; start: number; tooLong: boolean }
  * `budget.left` bytes have been read. Stops early (leaving `budget.left` at 0) when
  * the budget runs out; the last yielded `start` is then where the next read resumes.
  */
-async function* readBackwards(fd: fs.FileHandle, end: number, budget: { left: number }): AsyncGenerator<BackLine> {
+async function* readBackwards(fd: FileHandle, end: number, budget: { left: number }): AsyncGenerator<BackLine> {
   let pos = end;
   let carry: Buffer = Buffer.alloc(0);
   let carryTooLong = false;
