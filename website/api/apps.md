@@ -18,6 +18,8 @@ Manage Docker-compose apps installed on the gateway. Apps can be sourced from th
 | `POST` | `/api/v1/apps/install` | Admin | Start async install → returns `jobId` |
 | `POST` | `/api/v1/apps/inspect` | Admin | Read-only preview of a source → required/generated secrets (no install) |
 | `GET` | `/api/v1/apps/jobs/:jobId` | Key | Poll install/update job status + logs |
+| `GET` | `/api/v1/apps/stats` | Key | Per-container stats, health and uptime for every installed app |
+| `GET` | `/api/v1/apps/:name/stats` | Key | The same for one app |
 | `GET` | `/api/v1/apps/:name` | Key | Get installed app info |
 | `DELETE` | `/api/v1/apps/:name` | Admin | Uninstall app (docker down + cleanup) |
 | `POST` | `/api/v1/apps/:name/start` | Admin | Start stopped app |
@@ -313,6 +315,75 @@ When `status` is `failed`, `error` contains the failure message. If the containe
 | Status | When |
 |--------|------|
 | 404 | Job ID not found |
+
+---
+
+## GET /api/v1/apps/stats {#get-apiv1appsstats}
+
+Per-container CPU, memory, network, health and uptime for **every** installed app,
+in one call. Built for dashboards that poll (the GetPod `/control` apps table):
+one request costs at most four docker calls no matter how many apps are installed,
+and `GET /api/v1/apps` is never slowed down by it.
+
+**Auth:** any valid API key (same as `GET /api/v1/apps`). Advertised as
+`capabilities.apps: ["stats"]` by [`GET /api/v1/capabilities`](/api/system#capabilities);
+older gateways do not have the key and answer this path with the app lookup's `404`.
+
+```json
+{
+  "sampledAt": "2026-12-15T09:00:00.000Z",
+  "stale": false,
+  "engine": "ok",
+  "apps": [
+    {
+      "name": "n8n",
+      "status": "running",
+      "containers": [
+        {
+          "service": "web",
+          "container": "n8n-web",
+          "image": "n8nio/n8n:1.80.0",
+          "state": "running",
+          "health": "healthy",
+          "startedAt": "2026-12-10T03:11:00Z",
+          "uptimeSec": 452940,
+          "restartCount": 0,
+          "cpuPercent": 1.8,
+          "memoryBytes": 73400320,
+          "memoryLimitBytes": 536870912,
+          "netRxBytes": 1050000,
+          "netTxBytes": 524000
+        }
+      ]
+    }
+  ],
+  "images": { "count": 8, "sizeBytes": 4617089843 }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `sampledAt` | When docker was sampled. Samples are cached for 5 s and shared between concurrent callers. |
+| `stale` | `true` when the latest refresh failed and the previous sample (at most 60 s old) is served instead. |
+| `engine` | `ok`, or `unreachable` when docker is missing, fails or times out (5 s) and there is no recent sample. Then every app is listed with `containers: []`. The status code is still `200`. |
+| `apps[].status` | The stored app status (the same value `GET /api/v1/apps` starts from). `restoring: true` is added while the boot-time restore owns the app. |
+| `containers[]` | Containers of the app's compose project (`com.docker.compose.project` = app name), sorted by name. Empty when none exist. |
+| `health` | `healthy`, `unhealthy`, `starting`, or `none` when the container has **no healthcheck** (never reported as healthy). |
+| `startedAt`, `uptimeSec` | Only for a running container; `null` otherwise. |
+| `cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `netRxBytes`, `netTxBytes` | From `docker stats --no-stream`. `null` (never `0`) for a stopped container and for every container of an app that is `building` or restoring; no `docker stats` call is made for those. `memoryLimitBytes` is the host memory when the container has no limit. |
+| `images` | Count and total size of the images the app containers use (cached 60 s). Absent if docker could not report it. |
+
+Unknown is always `null` (or `none` for health), never `0`.
+
+An app literally named `stats` is still listed here and in `GET /api/v1/apps`, but
+`GET /api/v1/apps/stats` returns this report rather than that app's entry (the same
+holds for an app named `registry`).
+
+## GET /api/v1/apps/:name/stats {#get-apiv1appsnamestats}
+
+The entry of one app from [`GET /api/v1/apps/stats`](#get-apiv1appsstats), with the
+sample metadata merged in: `{ sampledAt, stale, engine, name, status, containers }`.
+`404` when the app is not installed. It shares the same 5 s cache.
 
 ---
 
