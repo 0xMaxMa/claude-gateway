@@ -168,8 +168,9 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
     "git": ["status", "summary"],
     "sessions": ["cwd"],
     "processes": ["list", "start", "stop"],
-    "apps": ["stats"],
-    "system": ["info"]
+    "apps": ["stats", "logs"],
+    "system": ["info"],
+    "logs": ["gateway", "agent"]
   },
   "filesRoot": "/home/user/projects"
 }
@@ -188,6 +189,7 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `capabilities.processes` | `string[]` | Routes of the processes API for folders under the files root (see below). |
 | `capabilities.apps` | `string[]` | Read routes of the [Apps API](/api/apps) beyond the app list. Absent when the gateway serves no apps API. |
 | `capabilities.system` | `string[]` | `info` when [`GET /api/v1/system`](#get-apiv1system) is usable by this key (admin keys only). |
+| `capabilities.logs` | `string[]` | Sources of [`GET /api/v1/logs`](#get-apiv1logs) this key may read (admin keys only). |
 | `filesRoot` | `string` | Top level. The absolute files root, the same value [`GET /files`](/api/files#get-files) reports as `root`: its real path, or the configured path while the folder does not exist yet. Present only when the files API is usable, so a client can turn a session `cwd` into a folder under the root without listing it. Absent on gateways that predate it. |
 | `filesUnavailable` | `"disabled"` | Top level. Present only when `files`, `git`, `sessions` and `processes` are empty because `gateway.files.enabled` is `false` or the root failed a safety check. Absent when the files API is usable. Treat any other value as "not available". |
 
@@ -201,8 +203,9 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `sessions` | `string[]` of operations | Currently `["cwd"]`: [session create](/api/sessions#post-apiv1agentsagentidsessions) accepts `cwd`, a folder under the files root, and runs the chat there. `cwd` is listed only when `gateway.orchestration` is on, because such a chat is started through [`POST /messages/accept`](/api/messages), which needs orchestration. Empty when the files API is off. |
 | `processes` | `string[]` of operations | Admin keys receive `list`, `start`, and `stop` when the files API is available. See the [Processes API](/api/processes) for request and response details. `GET /api/v1/processes?path=<folder>` reports one folder; without `path` it returns `{ processes: [{ path, running, listeners }] }` for every folder with a listener under the root. Start takes `{ path, script, executable, port? }`: `path` is the working folder under the files root, `script` is relative to that folder, `executable` is `sh` or `bash`, and `PORT` is set. Without a port the gateway chooses a free unprivileged port. Stop takes `{ path }` and signals matching listeners after checking process identity. Other keys receive an empty array. |
 
-| `apps` | `string[]` of routes | Currently `["stats"]`: [`GET /apps/stats`](/api/apps#get-apiv1appsstats) and `GET /apps/:name/stats` (any key) report per-container stats, health and uptime. The key is absent when the gateway runs without the apps API (no apps registry). Later releases may append values. |
+| `apps` | `string[]` of routes | Currently `["stats", "logs"]`. `stats`: [`GET /apps/stats`](/api/apps#get-apiv1appsstats) and `GET /apps/:name/stats` (any key) report per-container stats, health and uptime. `logs`: [`GET /apps/:name/logs`](/api/apps#get-apiv1appsnamelogs) tails a container log (admin keys only; other keys do not get this value). The key is absent when the gateway runs without the apps API (no apps registry). Later releases may append values. |
 | `system` | `string[]` of routes | Currently `["info"]`: [`GET /api/v1/system`](#get-apiv1system) reports the host OS, boot uptime and the gateway runtime. Admin keys only; every other key receives an empty array. |
+| `logs` | `string[]` of sources | Currently `["gateway", "agent"]`: the `source` values [`GET /api/v1/logs`](#get-apiv1logs) accepts. Admin keys only; every other key, and a gateway without a log directory, receives an empty array. |
 
 Channel identifiers are the gateway's canonical channel names — the same strings a
 session reports as its `channel` — drawn from `CHAT_CHANNELS` in
@@ -327,3 +330,48 @@ The gateway tracks and reports results through the normal task lifecycle.
 The private orchestration bridge checks membership, operator configuration and
 execution authorization before access. See the [safemode guide](../guide/safemode.md)
 for request IDs, asynchronous receipts, explicit takeover and result retrieval.
+
+## GET /api/v1/logs {#get-apiv1logs}
+
+A page of the gateway's own log (`gateway.log`) or one configured agent's log
+(`<agentId>.log`), redacted. These are the JSON-lines files `gateway logs` reads on
+the host. Built for the GetPod `/control` Gateway card.
+
+**Auth:** admin API key only (`401` without a key, `403` for any other key).
+Advertised as `capabilities.logs: ["gateway", "agent"]`.
+
+| Query | Default | Meaning |
+|-------|---------|---------|
+| `source` | `gateway` | `gateway`, or `agent:<agentId>` for an agent configured on this gateway. Session logs are not exposed. |
+| `tail` | `200` | Entries per page, at most `1000`. |
+| `before` | — | The `nextBefore` of an earlier response: the next older page. |
+| `since` | — | RFC 3339 time: only entries at or after it. Pass the previous `nextSince` to follow. |
+| `level` | — | Minimum level: `debug`, `info`, `warn` or `error`. Read from the record's own `level` field. |
+| `q` | — | Case-insensitive substring of the message or data, at most 200 characters. Matched after redaction, so a masked secret cannot be searched for. |
+
+```json
+{
+  "source": "agent:jackdory",
+  "entries": [
+    { "ts": "2026-12-15T08:59:58.123Z", "level": "warn", "message": "telegram poll retry", "data": { "attempt": 2 } }
+  ],
+  "nextBefore": "eyJpIjoxMjM0LCJvIjo1Njc4fQ",
+  "nextSince": "2026-12-15T08:59:58.124Z",
+  "truncated": false,
+  "redacted": true
+}
+```
+
+- Entries are oldest first. A line that is not a log record comes back as `{ ts: null, level: null, message }`; a line over 64 KiB is replaced by a placeholder.
+- **Redaction:** `message` and every string inside `data` pass the same rules as [container logs](/api/apps#get-apiv1appsnamelogs). A `data` field whose name is a credential (`token`, `apiKey`, `*_SECRET`, `password`, `cookie`, `authorization`, `*_URL`, …) is replaced whole by `«redacted»`, and values nested deeper than four levels are flattened to one redacted string.
+- **Paging:** `nextBefore` is opaque. It names a position in a file by inode, so it stays valid when the log rotates (`x.log` → `x.log.1`); once that generation is deleted the next page is empty with `nextBefore: null`. `nextBefore` is `null` when the oldest kept entry has been returned.
+- **Bounds:** at most 8 MiB is read per request and at most 256 KiB returned. When a bound stops the page early, `truncated` is `true` and `nextBefore` continues from where reading stopped.
+- **Follow:** call again every 2–3 s with `since=<nextSince>`. If more than `tail` entries arrived since the last poll, the newest `tail` are returned and `truncated` is `true` (a gap).
+- **Retention** follows `gateway.logs` (default 16 MiB × 3 rotated files per stream, files untouched for 14 days are deleted). Older entries are gone.
+- `Cache-Control: no-store`; nothing is cached or written by this route.
+
+| Status | Body `error` | When |
+|--------|--------------|------|
+| `200` | — | Also for an agent that has not logged anything yet (`entries: []`). |
+| `400` | `invalid_source`, `invalid_tail`, `invalid_cursor`, `invalid_since`, `invalid_level`, `invalid_q` | Bad query. |
+| `404` | `source_not_found` | `agent:<id>` names no configured agent. |

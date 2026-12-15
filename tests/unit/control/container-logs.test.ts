@@ -1,0 +1,202 @@
+import express from 'express';
+import request from 'supertest';
+import { createAppsRouter } from '../../../src/api/apps-router';
+import {
+  ContainerLogs, ContainerLogsError, parseContainerLogsQuery, parseDockerLogLines, LOGS_MAX_LINE_BYTES, LOGS_MAX_TAIL, LOGS_MAX_RESPONSE_BYTES,
+} from '../../../src/apps/container-logs';
+import { AppRuntimeStats } from '../../../src/apps/runtime-stats';
+import type { DockerRun, DockerRunResult } from '../../../src/apps/docker-run';
+import type { AppEntry } from '../../../src/apps/registry';
+import type { ApiKey } from '../../../src/types';
+
+const keys: ApiKey[] = [{ key: 'admin-key', agents: '*', admin: true }, { key: 'read-key', agents: '*' }];
+
+const ok = (stdout: string, stderr = ''): DockerRunResult => ({ stdout, stderr, status: 0, truncated: false });
+
+interface Fake { run: DockerRun; calls: string[][] }
+function fakeDocker(opts: {
+  containers?: Array<[string, string]>;
+  stdout?: string;
+  stderr?: string;
+  psFails?: boolean;
+  logsThrows?: boolean;
+  logsStatus?: number;
+} = {}): Fake {
+  const calls: string[][] = [];
+  const run: DockerRun = async (args) => {
+    calls.push(args);
+    if (args[0] === 'ps') {
+      if (opts.psFails) throw new Error('docker ps timed out after 5000ms');
+      return ok((opts.containers ?? [['c-web', 'web']]).map(([id, svc]) => `${id}\t${svc}`).join('\n') + '\n');
+    }
+    if (args[0] === 'logs') {
+      if (opts.logsThrows) throw new Error('docker logs timed out');
+      if (opts.logsStatus) return { stdout: '', stderr: 'Error response from daemon: secret internals', status: opts.logsStatus, truncated: false };
+      return ok(opts.stdout ?? '', opts.stderr ?? '');
+    }
+    throw new Error(`unexpected docker ${args.join(' ')}`);
+  };
+  return { run, calls };
+}
+
+const STDOUT = [
+  '2026-12-15T08:59:50.100000000Z server listening on :5678',
+  '2026-12-15T08:59:58.123456789Z request ok Authorization: Bearer abcdefghijklmnop',
+  '',
+].join('\n');
+const STDERR = '2026-12-15T08:59:55.000000000Z warning: DB_PASSWORD=hunter2hunter2 is weak\n';
+
+describe('parseContainerLogsQuery', () => {
+  it('defaults and clamps tail, normalises since', () => {
+    expect(parseContainerLogsQuery({})).toEqual({ tail: 200 });
+    expect(parseContainerLogsQuery({ tail: '5000' }).tail).toBe(LOGS_MAX_TAIL);
+    expect(parseContainerLogsQuery({ since: '2026-12-15T08:59:58.124Z' }).since).toBe('2026-12-15T08:59:58.124Z');
+  });
+
+  it.each([
+    [{ tail: '0' }, 'invalid_tail'],
+    [{ tail: '-1' }, 'invalid_tail'],
+    [{ tail: '1e3' }, 'invalid_tail'],
+    [{ since: 'yesterday' }, 'invalid_since'],
+    [{ stream: 'both' }, 'invalid_stream'],
+    [{ level: 'error' }, 'unsupported_filter'],
+  ])('rejects %j with %s', (q, code) => {
+    expect(() => parseContainerLogsQuery(q)).toThrow(ContainerLogsError);
+    try { parseContainerLogsQuery(q); } catch (e) { expect((e as ContainerLogsError).code).toBe(code); }
+  });
+});
+
+describe('parseDockerLogLines', () => {
+  it('splits the timestamp, keeps untimestamped lines, and caps long lines', () => {
+    const long = 'x'.repeat(LOGS_MAX_LINE_BYTES + 100);
+    const lines = parseDockerLogLines(`2026-12-15T08:59:50.1Z hello\nno timestamp here\n2026-12-15T08:59:51Z ${long}\n`, 'stdout');
+    expect(lines[0]).toMatchObject({ ts: '2026-12-15T08:59:50.100Z', text: 'hello', stream: 'stdout' });
+    expect(lines[1]).toMatchObject({ ts: null, text: 'no timestamp here' });
+    expect(Buffer.byteLength(lines[2].text)).toBeLessThanOrEqual(LOGS_MAX_LINE_BYTES + 3);
+    expect(lines[2].text.endsWith('…')).toBe(true);
+  });
+
+  it('never splits a multi-byte character when capping', () => {
+    const thai = 'ก'.repeat(LOGS_MAX_LINE_BYTES);
+    const [line] = parseDockerLogLines(`2026-12-15T08:59:50Z ${thai}\n`, 'stdout');
+    expect(line.text).not.toContain('�');
+  });
+});
+
+describe('ContainerLogs.tail', () => {
+  it('merges stdout and stderr by time, tags the stream, redacts, and gives a follow cursor', async () => {
+    const fake = fakeDocker({ stdout: STDOUT, stderr: STDERR });
+    const res = await new ContainerLogs(fake.run).tail('n8n', { tail: 200 });
+    expect(res.service).toBe('web');
+    expect(res.redacted).toBe(true);
+    expect(res.lines.map((l) => l.stream)).toEqual(['stdout', 'stderr', 'stdout']);
+    const text = res.lines.map((l) => l.text).join('\n');
+    expect(text).not.toContain('abcdefghijklmnop');
+    expect(text).not.toContain('hunter2hunter2');
+    expect(res.nextSince).toBe('2026-12-15T08:59:58.124Z');
+    expect(res.truncated).toBe(false);
+    // argv only, label filter for the app, container id last
+    expect(fake.calls[0]).toEqual(expect.arrayContaining(['--filter', 'label=com.docker.compose.project=n8n']));
+    expect(fake.calls[1]).toEqual(['logs', '--timestamps', '--tail', '200', 'c-web']);
+  });
+
+  it('passes since through and filters by stream', async () => {
+    const fake = fakeDocker({ stdout: STDOUT, stderr: STDERR });
+    const res = await new ContainerLogs(fake.run).tail('n8n', { tail: 10, since: '2026-12-15T08:59:00.000Z', stream: 'stderr' });
+    expect(fake.calls[1]).toEqual(['logs', '--timestamps', '--tail', '10', '--since', '2026-12-15T08:59:00.000Z', 'c-web']);
+    expect(res.lines).toHaveLength(1);
+    expect(res.lines[0].stream).toBe('stderr');
+  });
+
+  it('keeps only the newest tail lines', async () => {
+    const res = await new ContainerLogs(fakeDocker({ stdout: STDOUT, stderr: STDERR }).run).tail('n8n', { tail: 1 });
+    expect(res.lines).toHaveLength(1);
+    expect(res.lines[0].ts).toBe('2026-12-15T08:59:58.123Z');
+  });
+
+  it('requires service when the app has several, and 404s an unknown service', async () => {
+    const containers: Array<[string, string]> = [['c-web', 'web'], ['c-db', 'db']];
+    await expect(new ContainerLogs(fakeDocker({ containers }).run).tail('n8n', { tail: 5 }))
+      .rejects.toMatchObject({ status: 400, code: 'service_required', extra: { services: ['db', 'web'] } });
+    await expect(new ContainerLogs(fakeDocker({ containers }).run).tail('n8n', { tail: 5, service: 'cache' }))
+      .rejects.toMatchObject({ status: 404, code: 'service_not_found' });
+    const fake = fakeDocker({ containers, stdout: STDOUT });
+    const res = await new ContainerLogs(fake.run).tail('n8n', { tail: 5, service: 'db' });
+    expect(res.service).toBe('db');
+    expect(fake.calls[1][fake.calls[1].length - 1]).toBe('c-db');
+  });
+
+  it('answers an app with no containers with no lines and no logs call', async () => {
+    const fake = fakeDocker({ containers: [] });
+    const res = await new ContainerLogs(fake.run).tail('n8n', { tail: 5 });
+    expect(res.lines).toEqual([]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it('maps a missing or failing engine to 503 without echoing stderr', async () => {
+    await expect(new ContainerLogs(fakeDocker({ psFails: true }).run).tail('n8n', { tail: 5 })).rejects.toMatchObject({ status: 503, code: 'logs_unavailable' });
+    await expect(new ContainerLogs(fakeDocker({ logsThrows: true }).run).tail('n8n', { tail: 5 })).rejects.toMatchObject({ status: 503 });
+    const err = await new ContainerLogs(fakeDocker({ logsStatus: 1 }).run).tail('n8n', { tail: 5 }).catch((e) => e);
+    expect(err).toMatchObject({ status: 503 });
+    expect(err.message).not.toContain('secret internals');
+  });
+
+  it('caps the response size, dropping the oldest lines first', async () => {
+    const big = Array.from({ length: 200 }, (_, i) => `2026-12-15T08:59:${String(i % 60).padStart(2, '0')}.${String(i).padStart(3, '0')}Z ${'yo '.repeat(1000)}`).join('\n');
+    const res = await new ContainerLogs(fakeDocker({ stdout: big }).run).tail('n8n', { tail: 1000 });
+    expect(res.truncated).toBe(true);
+    expect(JSON.stringify(res).length).toBeLessThanOrEqual(LOGS_MAX_RESPONSE_BYTES + 1024);
+    expect(res.lines.length).toBeLessThan(200);
+  });
+});
+
+describe('GET /api/v1/apps/:name/logs', () => {
+  const entry = (name: string) => ({ name, status: 'running' } as AppEntry);
+  function router(logs: ContainerLogs) {
+    const registry = { list: async () => [entry('n8n')], get: async (n: string) => (n === 'n8n' ? entry('n8n') : undefined) };
+    const installer = { isRestoring: () => false, getRestoreFailure: () => undefined, reconcileStatus: async (e: AppEntry) => e };
+    const stats = new AppRuntimeStats({ list: async () => [], isRestoring: () => false }, async () => ok(''));
+    const app = express();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    app.use('/api', createAppsRouter(registry as any, installer as any, {} as any, keys, stats, logs));
+    return app;
+  }
+
+  it('is admin only: 401 without a key, 403 for a non-admin key', async () => {
+    const app = router(new ContainerLogs(fakeDocker({ stdout: STDOUT }).run));
+    expect((await request(app).get('/api/v1/apps/n8n/logs')).status).toBe(401);
+    expect((await request(app).get('/api/v1/apps/n8n/logs').set('X-Api-Key', 'read-key')).status).toBe(403);
+  });
+
+  it('serves redacted lines to the admin key without caching', async () => {
+    const res = await request(router(new ContainerLogs(fakeDocker({ stdout: STDOUT, stderr: STDERR }).run)))
+      .get('/api/v1/apps/n8n/logs?tail=50').set('X-Api-Key', 'admin-key');
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toMatchObject({ name: 'n8n', service: 'web', redacted: true, truncated: false });
+    expect(JSON.stringify(res.body)).not.toContain('hunter2hunter2');
+  });
+
+  it('404s an app that is not installed without calling docker', async () => {
+    const fake = fakeDocker();
+    const res = await request(router(new ContainerLogs(fake.run))).get('/api/v1/apps/nope/logs').set('X-Api-Key', 'admin-key');
+    expect(res.status).toBe(404);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('maps query and engine errors to 400/404/503 JSON', async () => {
+    const two = fakeDocker({ containers: [['c-web', 'web'], ['c-db', 'db']] });
+    const app = router(new ContainerLogs(two.run));
+    const bad = await request(app).get('/api/v1/apps/n8n/logs?tail=abc').set('X-Api-Key', 'admin-key');
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toBe('invalid_tail');
+    const level = await request(app).get('/api/v1/apps/n8n/logs?level=error').set('X-Api-Key', 'admin-key');
+    expect(level.body.error).toBe('unsupported_filter');
+    const needSvc = await request(app).get('/api/v1/apps/n8n/logs').set('X-Api-Key', 'admin-key');
+    expect(needSvc.status).toBe(400);
+    expect(needSvc.body).toMatchObject({ error: 'service_required', services: ['db', 'web'] });
+    const down = await request(router(new ContainerLogs(fakeDocker({ psFails: true }).run))).get('/api/v1/apps/n8n/logs').set('X-Api-Key', 'admin-key');
+    expect(down.status).toBe(503);
+    expect(down.body.error).toBe('logs_unavailable');
+  });
+});
