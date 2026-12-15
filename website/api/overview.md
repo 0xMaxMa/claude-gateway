@@ -83,6 +83,14 @@ Sessions are stored at `sessions/api-{chat_id}/` — symmetric with `telegram-{i
 | `GET` | `/api/v1/agents/:agentId/files/:filename` | Key | Read a workspace file |
 | `PUT` | `/api/v1/agents/:agentId/files/:filename` | Write | Write a workspace file |
 
+Allowed files: `SOUL.md`, `USER.md`, `MEMORY.md`, `AGENTS.md`, `HEARTBEAT.md`, `IDENTITY.md`.
+`GET` answers `{ filename, content, etag }` and sends the same value as the `ETag`
+header (an empty file has an ETag too). `PUT` takes `{ content }`; send the ETag you
+read as `If-Match` to write only if nobody changed the file since. A stale ETag gets
+`412 { error: "etag_mismatch", etag: <current> }` and the file is left untouched.
+Without `If-Match` the write is unconditional. Gateways that advertise
+`capabilities.memory_overview` with `etag` support this; older ones ignore `If-Match`.
+
 ## Files API {#files-api}
 
 Paths are relative to `gateway.files.root` (default `~/projects`). See [Files](/api/files).
