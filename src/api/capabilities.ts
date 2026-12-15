@@ -84,6 +84,9 @@ export const SYSTEM_CAPABILITIES = ['info'] as const;
 export type SystemCapability = (typeof SYSTEM_CAPABILITIES)[number];
 export const LOGS_CAPABILITIES = ['gateway', 'agent'] as const;
 export type LogsCapability = (typeof LOGS_CAPABILITIES)[number];
+/** `usage`: `agent` is `GET /v1/agents/:id/usage` and `GET /v1/usage`, scoped to the agents the key may access. */
+export const USAGE_CAPABILITIES = ['agent'] as const;
+export type UsageCapability = (typeof USAGE_CAPABILITIES)[number];
 
 /** Which optional routers this gateway mounted; a capability is advertised only for a mounted router. */
 export interface MountedFeatures {
@@ -94,12 +97,13 @@ export interface MountedFeatures {
 }
 
 /** The `/control` read-API tokens `apiKey` may use. Without a key (tests) the admin answer is given. */
-export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system' | 'logs'> {
+export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system' | 'logs' | 'usage'> {
   const admin = !apiKey || isAdmin(apiKey);
   return {
     ...(features.apps ? { apps: APPS_CAPABILITIES.filter((t) => admin || !APPS_ADMIN_ONLY.includes(t)) } : {}),
     system: admin ? [...SYSTEM_CAPABILITIES] : [],
     logs: admin && features.logs ? [...LOGS_CAPABILITIES] : [],
+    usage: [...USAGE_CAPABILITIES],
   };
 }
 
@@ -116,6 +120,7 @@ export interface CapabilitiesResponse {
     apps?: AppsCapability[];
     system: SystemCapability[];
     logs: LogsCapability[];
+    usage: UsageCapability[];
   };
   /** Why `files`, `git`, `sessions` and `processes` are empty; absent when the files API is usable. */
   filesUnavailable?: FilesUnavailable;
