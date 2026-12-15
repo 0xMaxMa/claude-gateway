@@ -171,7 +171,8 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
     "apps": ["stats", "logs"],
     "system": ["info"],
     "logs": ["gateway", "agent"],
-    "usage": ["agent"]
+    "usage": ["agent"],
+    "memory_overview": ["activity", "pending", "etag"]
   },
   "filesRoot": "/home/user/projects"
 }
@@ -192,6 +193,7 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `capabilities.system` | `string[]` | `info` when [`GET /api/v1/system`](#get-apiv1system) is usable by this key (admin keys only). |
 | `capabilities.logs` | `string[]` | Sources of [`GET /api/v1/logs`](#get-apiv1logs) this key may read (admin keys only). |
 | `capabilities.usage` | `string[]` | `agent` when the [token usage routes](#get-apiv1agentsagentidusage) are served. Every key gets it; the routes only answer for agents the key may access. |
+| `capabilities.memory_overview` | `string[]` | Blocks of [`GET /api/v1/agents/:agentId/memory-overview`](#get-apiv1agentsagentidmemory-overview), plus `etag` when workspace files carry an ETag and honour `If-Match`. |
 | `filesRoot` | `string` | Top level. The absolute files root, the same value [`GET /files`](/api/files#get-files) reports as `root`: its real path, or the configured path while the folder does not exist yet. Present only when the files API is usable, so a client can turn a session `cwd` into a folder under the root without listing it. Absent on gateways that predate it. |
 | `filesUnavailable` | `"disabled"` | Top level. Present only when `files`, `git`, `sessions` and `processes` are empty because `gateway.files.enabled` is `false` or the root failed a safety check. Absent when the files API is usable. Treat any other value as "not available". |
 
@@ -209,6 +211,7 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `system` | `string[]` of routes | Currently `["info"]`: [`GET /api/v1/system`](#get-apiv1system) reports the host OS, boot uptime and the gateway runtime. Admin keys only; every other key receives an empty array. |
 | `logs` | `string[]` of sources | Currently `["gateway", "agent"]`: the `source` values [`GET /api/v1/logs`](#get-apiv1logs) accepts. Admin keys only; every other key, and a gateway without a log directory, receives an empty array. |
 | `usage` | `string[]` of routes | Currently `["agent"]`: [`GET /api/v1/agents/:agentId/usage`](#get-apiv1agentsagentidusage) and `GET /api/v1/usage`. |
+| `memory_overview` | `string[]` | Currently `["activity", "pending", "etag"]`. `activity` and `pending` are the blocks of [`GET /api/v1/agents/:agentId/memory-overview`](#get-apiv1agentsagentidmemory-overview). `etag`: [`GET /api/v1/agents/:agentId/files/:filename`](/api/overview#workspace-file-api) returns an `ETag` and `PUT` honours `If-Match` with `412` on a mismatch. Gateways without `etag` ignore `If-Match`, so do not rely on it there. |
 
 Channel identifiers are the gateway's canonical channel names — the same strings a
 session reports as its `channel` — drawn from `CHAT_CHANNELS` in
@@ -437,3 +440,49 @@ Same auth rule per agent; agents the key cannot access are left out. `range` as 
 `activity` is `busy` while one of the agent's sessions is processing a turn and
 `idle` otherwise (including when no session is alive). It is a live reading, not
 part of the cached totals.
+
+## GET /api/v1/agents/:agentId/memory-overview {#get-apiv1agentsagentidmemory-overview}
+
+What has happened to an agent's memory lately, and what work is still open. Built
+for the GetPod Memory tab; read-only.
+
+The path is `memory-overview` rather than `memory/overview` because
+`/api/v1/agents/:agentId/memory/:noteId` is the knowledge note API, where
+`overview` would be a note id.
+
+**Auth:** any key that may access the agent (`401`, `403`, `404` as for the other
+agent routes). Advertised as `capabilities.memory_overview`.
+
+| Query | Default | Meaning |
+|-------|---------|---------|
+| `range` | `7d` | `24h`, `7d`, `30d`, `90d` or `all`, from 00:00 in `gateway.timezone`. Applies to `activity`. |
+| `limit` | `20` | Activity runs per page, at most `100`. |
+| `before` | — | The `activity.nextBefore` of an earlier response. |
+
+```json
+{
+  "agentId": "jackdory",
+  "range": "7d",
+  "activity": {
+    "runs": [
+      { "id": "dream:jackdory:1765789200000", "agent": "jackdory", "kind": "memory_dream", "status": "completed", "startedAt": 1765789200000, "endedAt": 1765789200000, "summary": "…", "proposalCount": 3 }
+    ],
+    "nextBefore": null,
+    "unavailable": []
+  },
+  "pending": {
+    "tasks": [{ "taskId": "…", "sessionId": "…", "title": "…", "state": "running", "updatedAt": "2026-12-15T08:59:00.000Z" }],
+    "questions": [{ "taskId": "…", "sessionId": "…", "questionId": "…", "prompt": "…", "askedAt": "2026-12-15T08:58:00.000Z" }],
+    "truncated": false
+  },
+  "handoff": null
+}
+```
+
+- `activity.runs` are the agent's memory dreams and session compactions, newest first: the same records as the dashboard's Memory activity view, summarised (`summary` at most 400 characters, proposal and item lists replaced by counts). `unavailable` names audit sources that could not be read. Activity is cached for 5 s per agent.
+- `pending.tasks` are tasks not yet completed, failed or cancelled, newest first, at most 50 (`truncated: true` when there are more). `questions` are the questions those tasks are waiting on. An admin key sees every task of the agent; any other key sees only tasks of conversations its own principal owns.
+- `pending` is `null` when the agent has no orchestration (unknown, not "nothing open").
+- `handoff` is always `null` for now; it is reserved for an automatic session reset with a handoff summary.
+- Summaries, outcomes, task titles and question text pass the secret redaction rules. Ids are left intact.
+- Editing memory is not part of this route. Use the [workspace file API](/api/overview#workspace-file-api) for `MEMORY.md` with `If-Match` (see `etag` above) and the knowledge note API for `memory/*.md`.
+- `400` `invalid_range` / `invalid_limit` / `invalid_cursor`; `503 memory_overview_unavailable` when the reader is busy or failed.
