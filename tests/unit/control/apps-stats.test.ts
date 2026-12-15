@@ -12,9 +12,9 @@ const NOW = Date.parse('2026-12-15T09:00:00Z');
 const keys: ApiKey[] = [{ key: 'admin-key', agents: '*', admin: true }, { key: 'read-key', agents: '*' }];
 
 const entry = (name: string, status: AppEntry['status'] = 'running'): AppEntry => ({
-  name, version: '1.0.0', commit: 'a'.repeat(40), installPath: `/apps/${name}`, ports: [], status,
-  installedAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
-} as AppEntry);
+  name, version: '1.0.0', commit: 'a'.repeat(40), githubUrl: `https://github.com/example/${name}`, installPath: `/apps/${name}`,
+  ports: [], sockets: {}, status, source: 'registry', installedAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+});
 
 function inspectRow(id: string, project: string, service: string, opts: { running?: boolean; health?: string; startedAt?: string; image?: string; restarts?: number } = {}) {
   const running = opts.running ?? true;
