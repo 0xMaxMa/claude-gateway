@@ -1,4 +1,4 @@
-import { redactLine } from '../../src/cli/redact';
+import { redactLine, redactValue, isSecretKeyName } from '../../src/cli/redact';
 import { selectDiagnosticLines } from '../../src/cli/commands/debug-bundle';
 
 describe('cli redact redactLine', () => {
@@ -73,5 +73,37 @@ describe('cli debug-bundle selectDiagnosticLines', () => {
   it('leaves lines under the length cap untouched', () => {
     const lines = selectDiagnosticLines('WARN short line', 4000, 200);
     expect(lines).toEqual(['WARN short line']);
+  });
+});
+
+describe('HTTP credential headers and structured values (#717)', () => {
+  it('masks Authorization whatever the scheme, and Cookie / Set-Cookie values', () => {
+    for (const line of [
+      'Authorization: Basic dXNlcjpwYXNz',
+      'proxy-authorization: Digest abcdef',
+      'Cookie: gp_session=abc123; theme=dark',
+      'Set-Cookie: sid=abc123; Path=/; HttpOnly',
+      'X-Api-Key: shortkey1',
+    ]) {
+      const out = redactLine(line);
+      for (const secret of ['dXNlcjpwYXNz', 'abcdef', 'abc123', 'shortkey1']) expect(out).not.toContain(secret);
+      expect(out).toContain('«redacted»');
+    }
+  });
+
+  it('names credential fields, including camelCase and header names', () => {
+    for (const key of ['token', 'botToken', 'apiKey', 'api_key', 'x-api-key', 'CLIENT_SECRET', 'password', 'cookie', 'Set-Cookie', 'authorization', 'DATABASE_URL', 'credentials']) {
+      expect(isSecretKeyName(key)).toBe(true);
+    }
+    for (const key of ['tokens', 'inputTokens', 'message', 'agentId', 'url', 'status']) expect(isSecretKeyName(key)).toBe(false);
+  });
+
+  it('redacts structured values: credential fields wholesale, strings by rule, deep values flattened', () => {
+    const out = redactValue({ apiKey: { nested: 'x' }, note: 'Bearer abcdefghijkl', n: 3, ok: true, none: null, list: [{ token: 't' }], deep: { a: { b: { c: { d: 'password=hunter2' } } } } });
+    expect(out).toEqual({
+      apiKey: '«redacted»', note: 'Bearer «redacted»', n: 3, ok: true, none: null, list: [{ token: '«redacted»' }],
+      deep: { a: { b: { c: expect.any(String) } } },
+    });
+    expect(JSON.stringify(out)).not.toContain('hunter2');
   });
 });

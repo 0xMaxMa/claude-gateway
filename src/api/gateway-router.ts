@@ -48,6 +48,7 @@ import { createCronRouter } from './cron-router';
 import { createMetaRouter } from './meta-router';
 import { createCapabilitiesRouter } from './capabilities';
 import { createSystemRouter } from './system-router';
+import { createLogsRouter, GatewayLogReader } from './logs-router';
 import { GATEWAY_VERSION } from './gateway-version';
 import { createWorkspaceRouter } from './workspace-router';
 import { createFilesRouter } from './files-router';
@@ -847,9 +848,14 @@ export class GatewayRouter {
     // feature-detect this build instead of pinning to a version number.
     if (this.gatewayConfig?.gateway?.api?.keys?.length) {
       const appsMounted = !!(this.appsRegistry && this.appInstaller && this.appRegistryClient);
-      this.app.use('/api', createCapabilitiesRouter(this.gatewayConfig.gateway.api.keys, this.gatewayConfig, { apps: appsMounted }));
+      const logDir = this.gatewayConfig.gateway.logDir;
+      this.app.use('/api', createCapabilitiesRouter(this.gatewayConfig.gateway.api.keys, this.gatewayConfig, { apps: appsMounted, logs: !!logDir }));
       // GET /api/v1/system — pod OS, boot uptime, gateway runtime (admin key; GetPod /control).
       this.app.use('/api', createSystemRouter(this.gatewayConfig.gateway.api.keys));
+      // GET /api/v1/logs — redacted gateway/agent log pages (admin key; GetPod /control).
+      if (logDir) {
+        this.app.use('/api', createLogsRouter(this.gatewayConfig.gateway.api.keys, new GatewayLogReader(logDir), () => [...this.agents.keys()]));
+      }
     }
 
     // Mount apps router (admin routes for installing/managing apps)

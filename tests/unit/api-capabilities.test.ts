@@ -22,6 +22,7 @@ import {
   GIT_CAPABILITIES,
   SESSIONS_CAPABILITIES,
   APPS_CAPABILITIES,
+  LOGS_CAPABILITIES,
   SYSTEM_CAPABILITIES,
 } from '../../src/api/capabilities';
 import { GATEWAY_VERSION } from '../../src/api/gateway-version';
@@ -60,6 +61,7 @@ describe('GET /api/v1/capabilities', () => {
         sessions: expect.any(Array),
         processes: expect.any(Array),
         system: expect.any(Array),
+        logs: expect.any(Array),
       },
     });
     expect(res.body.version.length).toBeGreaterThan(0);
@@ -188,7 +190,7 @@ describe('GET /api/v1/capabilities', () => {
     expect(new Set(CROSS_CHANNEL_MESSAGE_CHANNELS).size).toBe(CROSS_CHANNEL_MESSAGE_CHANNELS.length);
   });
 
-  it.each([['files', FILES_CAPABILITIES], ['git', GIT_CAPABILITIES], ['sessions', SESSIONS_CAPABILITIES], ['apps', APPS_CAPABILITIES], ['system', SYSTEM_CAPABILITIES]] as const)(
+  it.each([['files', FILES_CAPABILITIES], ['git', GIT_CAPABILITIES], ['sessions', SESSIONS_CAPABILITIES], ['apps', APPS_CAPABILITIES], ['system', SYSTEM_CAPABILITIES], ['logs', LOGS_CAPABILITIES]] as const)(
     'system.md shows the %s array the gateway serves, in the example and the reference table',
     (key, tokens) => {
       const full = fs.readFileSync(path.join(__dirname, '../../website/api/system.md'), 'utf8');
@@ -202,7 +204,7 @@ describe('GET /api/v1/capabilities', () => {
   );
 
   describe('/control read APIs (#715)', () => {
-    function appWith(features: { apps?: boolean }) {
+    function appWith(features: { apps?: boolean; logs?: boolean }) {
       const app = express();
       app.use('/api', createCapabilitiesRouter(apiKeys, undefined, features));
       return app;
@@ -213,6 +215,19 @@ describe('GET /api/v1/capabilities', () => {
       expect(without.body.capabilities).not.toHaveProperty('apps');
       const withApps = await request(appWith({ apps: true })).get('/api/v1/capabilities').set(as('sk-pod-read'));
       expect(withApps.body.capabilities.apps).toEqual(['stats']);
+    });
+
+    it('advertises app logs and gateway/agent logs to admin keys only, and logs only when mounted', async () => {
+      const admin = await request(appWith({ apps: true, logs: true })).get('/api/v1/capabilities').set(AUTH);
+      expect(admin.body.capabilities.apps).toEqual(['stats', 'logs']);
+      expect(admin.body.capabilities.logs).toEqual(['gateway', 'agent']);
+      for (const key of ['sk-pod-write', 'sk-pod-read', 'sk-agent']) {
+        const res = await request(appWith({ apps: true, logs: true })).get('/api/v1/capabilities').set(as(key));
+        expect(res.body.capabilities.apps).toEqual(['stats']);
+        expect(res.body.capabilities.logs).toEqual([]);
+      }
+      const unmounted = await request(appWith({ apps: true })).get('/api/v1/capabilities').set(AUTH);
+      expect(unmounted.body.capabilities.logs).toEqual([]);
     });
 
     it('advertises system info to an admin key and an empty array to every other key', async () => {
