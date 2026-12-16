@@ -2,6 +2,8 @@ jest.mock('../../../src/config/claude-settings', () => ({claudeSettingsEnv: () =
 import { PaxaLabsStt, transcribePaxa } from '../../../src/voice/providers/paxalabs-stt';
 import { PCM16 } from '../../../src/voice/types';
 import { VoiceTurnManager } from '../../../src/voice/turn-manager';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
 
 describe('Paxa batch recognition', () => {
   const previous = process.env.PAXALABS_API_KEY;
@@ -71,17 +73,38 @@ test('Paxa TTS keeps the chosen voice and binary MP3 frames', async () => {
   expect(close).toHaveBeenCalled();
 });
 
+// A stand-in for the ffmpeg decoder that EncodedAudioTts.synthesize spawns: swallows stdin, ends stdout and closes
+// once killed. The cancellation test below is about the Agent text stream, not decoding, and with the real spawn it
+// failed with TTS_DECODER_UNAVAILABLE on any host without ffmpeg (main on the gateway host, 2026-12-09/11).
+function fakeDecoder() {
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill: (_signal?: string) => true });
+  proc.stdin.resume();
+  let closed = false;
+  proc.kill = () => {
+    if (!closed) { closed = true; proc.stdout.end(); setImmediate(() => proc.emit('close', null, 'SIGKILL')); }
+    return true;
+  };
+  return proc;
+}
+
 test('Paxa cancellation does not wait for the next Agent text chunk', async () => {
-  const { PaxaLabsTts } = await import('../../../src/voice/providers/paxalabs-tts');
-  const { BoundedQueue } = await import('../../../src/voice/queue');
-  const messages = new BoundedQueue<Record<string, unknown>>(65536, () => 1);
-  const controller = new AbortController();
-  const connect = async () => ({ messages, send: async () => {}, audio: async () => {}, close: () => messages.close() });
-  const tts = new PaxaLabsTts({ base: new URL('https://api.paxalabs.com/v1/'), key: 'fixture' }, undefined, connect);
-  async function* text() { yield 'hello'; await new Promise(() => {}); }
-  const iterator = tts.synthesize({ text: text(), voiceId: 'nomyen', outputFormat: PCM16, signal: controller.signal })[Symbol.asyncIterator]();
-  const result = iterator.next();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  controller.abort();
-  await expect(result).resolves.toMatchObject({ done: true });
+  const childProcess = require('child_process') as typeof import('child_process');
+  const spawn = jest.spyOn(childProcess, 'spawn').mockImplementation((() => fakeDecoder()) as unknown as typeof childProcess.spawn);
+  try {
+    const { PaxaLabsTts } = await import('../../../src/voice/providers/paxalabs-tts');
+    const { BoundedQueue } = await import('../../../src/voice/queue');
+    const messages = new BoundedQueue<Record<string, unknown>>(65536, () => 1);
+    const controller = new AbortController();
+    const connect = async () => ({ messages, send: async () => {}, audio: async () => {}, close: () => messages.close() });
+    const tts = new PaxaLabsTts({ base: new URL('https://api.paxalabs.com/v1/'), key: 'fixture' }, undefined, connect);
+    async function* text() { yield 'hello'; await new Promise(() => {}); }
+    const iterator = tts.synthesize({ text: text(), voiceId: 'nomyen', outputFormat: PCM16, signal: controller.signal })[Symbol.asyncIterator]();
+    const result = iterator.next();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    controller.abort();
+    await expect(result).resolves.toMatchObject({ done: true });
+    expect(spawn).toHaveBeenCalledWith('ffmpeg', expect.any(Array), expect.anything());
+  } finally {
+    spawn.mockRestore();
+  }
 });

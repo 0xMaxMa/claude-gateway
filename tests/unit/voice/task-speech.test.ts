@@ -37,10 +37,14 @@ test.each([['ไม่เอา ไม่', 'stop'], ['เอา ฝากนะ
 });
 test('the default budget ends a hung call as a stop at 3 s', async () => {
   const hung = jest.fn((_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason))));
-  const started = Date.now();
+  // performance.now(), not the wall clock: AbortSignal.timeout runs on a monotonic clock, so a wall-clock step (an
+  // unsynced host's NTP correction) measured 2863 ms for the 3000 ms bound and failed the >= 2900.
+  const started = performance.now();
   const result = await taskSpeechKind('ไม่เอา ไม่', { model: 'claude-haiku-5-5', connection, fetch: hung as unknown as typeof globalThis.fetch });
+  const elapsed = performance.now() - started;
   expect(result).toMatchObject({ kind: 'stop', outcome: 'failed', code: 'TIMEOUT' });
-  expect(Date.now() - started).toBeGreaterThanOrEqual(2900);expect(Date.now() - started).toBeLessThan(4500);
+  expect(elapsed).toBeGreaterThanOrEqual(2900);expect(elapsed).toBeLessThan(4500);
+  expect(result.elapsedMs).toBeGreaterThanOrEqual(2900);expect(result.elapsedMs).toBeLessThan(4500);
 });
 
 test('a model that rejects a forced tool choice is asked with auto', async () => {

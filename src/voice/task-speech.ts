@@ -31,7 +31,9 @@ export interface TaskSpeechResult { kind: TaskSpeech; outcome: 'declared' | 'fai
  * "เอา ฝากนะ ทำไงอะ") became revises that replaced the Notion goal and dropped its prepared story.
  */
 export async function taskSpeechKind(transcript: string, options: { model: string; timeoutMs?: number; signal?: AbortSignal; connection?: () => ModelConnection; fetch?: typeof fetch }): Promise<TaskSpeechResult> {
-  const started = Date.now();
+  // Monotonic: elapsedMs is measured against the AbortSignal.timeout budget, which runs on a monotonic clock; on a
+  // host whose wall clock steps (NTP), the wall-clock delta read 2863 ms for the 3000 ms timeout.
+  const started = performance.now();
   try {
     const connection = (options.connection ?? agentIdentity)();
     const endpoint = messagesEndpoint(connection.baseUrl);
@@ -43,11 +45,11 @@ export async function taskSpeechKind(transcript: string, options: { model: strin
         messages: [{ role: 'user', content: `<heard>\n${transcript.slice(0, 2000)}\n</heard>` }] }) });
     const body = await response.json().catch(() => undefined) as { content?: Array<{ type?: string; name?: string; input?: { kind?: unknown } }>; usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
     const usage = { inputTokens: body?.usage?.input_tokens, outputTokens: body?.usage?.output_tokens };
-    if (!response.ok) return { ...usage, kind: 'stop', outcome: 'failed', code: `HTTP_${response.status}`, elapsedMs: Date.now() - started };
+    if (!response.ok) return { ...usage, kind: 'stop', outcome: 'failed', code: `HTTP_${response.status}`, elapsedMs: Math.round(performance.now() - started) };
     const kind = body?.content?.find(part => part.type === 'tool_use' && part.name === TOOL.name)?.input?.kind;
-    if (!TASK_SPEECH_KINDS.includes(kind as TaskSpeech)) return { ...usage, kind: 'stop', outcome: 'failed', code: 'NO_DECLARATION', elapsedMs: Date.now() - started };
-    return { ...usage, kind: kind as TaskSpeech, outcome: 'declared', elapsedMs: Date.now() - started };
+    if (!TASK_SPEECH_KINDS.includes(kind as TaskSpeech)) return { ...usage, kind: 'stop', outcome: 'failed', code: 'NO_DECLARATION', elapsedMs: Math.round(performance.now() - started) };
+    return { ...usage, kind: kind as TaskSpeech, outcome: 'declared', elapsedMs: Math.round(performance.now() - started) };
   } catch (error) {
-    return { kind: 'stop', outcome: 'failed', code: options.signal?.aborted ? 'CANCELLED' : (error as { name?: unknown } | undefined)?.name === 'TimeoutError' ? 'TIMEOUT' : 'UNAVAILABLE', elapsedMs: Date.now() - started };
+    return { kind: 'stop', outcome: 'failed', code: options.signal?.aborted ? 'CANCELLED' : (error as { name?: unknown } | undefined)?.name === 'TimeoutError' ? 'TIMEOUT' : 'UNAVAILABLE', elapsedMs: Math.round(performance.now() - started) };
   }
 }
