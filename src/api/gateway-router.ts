@@ -49,6 +49,7 @@ import { createMetaRouter } from './meta-router';
 import { createCapabilitiesRouter } from './capabilities';
 import { GATEWAY_VERSION } from './gateway-version';
 import { createWorkspaceRouter } from './workspace-router';
+import { createKnowledgeRouter } from './knowledge-router';
 import { createFilesRouter } from './files-router';
 import { createGitRouter } from './git-router';
 import { createProcessesRouter } from './processes-router';
@@ -755,6 +756,13 @@ export class GatewayRouter {
         this.gatewayConfig.gateway.api.keys,
       );
       this.app.use('/api', workspaceRouter);
+      // Scoped (canAccessAgent/canWriteAgent) memory + shared-KB note API for the
+      // GetPod Knowledge menu — distinct from the admin-only /knowledge/* dashboard routes.
+      this.app.use('/api', createKnowledgeRouter(
+        this.configs,
+        this.gatewayConfig.gateway.api.keys,
+        () => this.gatewayConfig?.gateway?.knowledge,
+      ));
     }
 
     // Mount the pod-wide files and git API (gateway.files.root, default ~/projects)
