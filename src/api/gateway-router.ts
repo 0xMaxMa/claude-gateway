@@ -47,6 +47,7 @@ import { telegramStateDir } from '../telegram/access';
 import { createCronRouter } from './cron-router';
 import { createMetaRouter } from './meta-router';
 import { createCapabilitiesRouter } from './capabilities';
+import { createSystemRouter } from './system-router';
 import { GATEWAY_VERSION } from './gateway-version';
 import { createWorkspaceRouter } from './workspace-router';
 import { createKnowledgeRouter } from './knowledge-router';
@@ -853,7 +854,10 @@ export class GatewayRouter {
     // Mount the capability manifest (GET /api/v1/capabilities) so clients can
     // feature-detect this build instead of pinning to a version number.
     if (this.gatewayConfig?.gateway?.api?.keys?.length) {
-      this.app.use('/api', createCapabilitiesRouter(this.gatewayConfig.gateway.api.keys, this.gatewayConfig));
+      const appsMounted = !!(this.appsRegistry && this.appInstaller && this.appRegistryClient);
+      this.app.use('/api', createCapabilitiesRouter(this.gatewayConfig.gateway.api.keys, this.gatewayConfig, { apps: appsMounted }));
+      // GET /api/v1/system — pod OS, boot uptime, gateway runtime (admin key; GetPod /control).
+      this.app.use('/api', createSystemRouter(this.gatewayConfig.gateway.api.keys));
     }
 
     // Mount apps router (admin routes for installing/managing apps)

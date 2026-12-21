@@ -168,7 +168,9 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
     "git": ["status", "summary"],
     "sessions": ["cwd"],
     "processes": ["list", "start", "stop"],
-    "knowledge": ["memory", "shared_kb"]
+    "knowledge": ["memory", "shared_kb"],
+    "apps": ["stats"],
+    "system": ["info"]
   },
   "filesRoot": "/home/user/projects"
 }
@@ -186,6 +188,8 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `capabilities.sessions` | `string[]` | `cwd` when a session may be bound to a folder under the files root (see below). |
 | `capabilities.processes` | `string[]` | Routes of the processes API for folders under the files root (see below). |
 | `capabilities.knowledge` | `string[]` | Note scopes of the [knowledge notes API](/api/workspace#knowledge-notes-api) (see below). Absent on gateways that predate it. |
+| `capabilities.apps` | `string[]` | Read routes of the [Apps API](/api/apps) beyond the app list. Absent when the gateway serves no apps API. |
+| `capabilities.system` | `string[]` | `info` when [`GET /api/v1/system`](#get-apiv1system) is usable by this key (admin keys only). |
 | `filesRoot` | `string` | Top level. The absolute files root, the same value [`GET /files`](/api/files#get-files) reports as `root`: its real path, or the configured path while the folder does not exist yet. Present only when the files API is usable, so a client can turn a session `cwd` into a folder under the root without listing it. Absent on gateways that predate it. |
 | `filesUnavailable` | `"disabled"` | Top level. Present only when `files`, `git`, `sessions` and `processes` are empty because `gateway.files.enabled` is `false` or the root failed a safety check. Absent when the files API is usable. Treat any other value as "not available". |
 
@@ -199,6 +203,8 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `sessions` | `string[]` of operations | Currently `["cwd"]`: [session create](/api/sessions#post-apiv1agentsagentidsessions) accepts `cwd`, a folder under the files root, and runs the chat there. `cwd` is listed only when `gateway.orchestration` is on, because such a chat is started through [`POST /messages/accept`](/api/messages), which needs orchestration. Empty when the files API is off. |
 | `processes` | `string[]` of operations | Admin keys receive `list`, `start`, and `stop` when the files API is available. See the [Processes API](/api/processes) for request and response details. `GET /api/v1/processes?path=<folder>` reports one folder; without `path` it returns `{ processes: [{ path, running, listeners }] }` for every folder with a listener under the root. Start takes `{ path, script, executable, port? }`: `path` is the working folder under the files root, `script` is relative to that folder, `executable` is `sh` or `bash`, and `PORT` is set. Without a port the gateway chooses a free unprivileged port. Stop takes `{ path }` and signals matching listeners after checking process identity. Other keys receive an empty array. |
 | `knowledge` | `string[]` of scopes | Currently `["memory", "shared_kb"]`: the [knowledge notes API](/api/workspace#knowledge-notes-api) serves an agent's own `memory/*.md` notes under `/api/v1/agents/:agentId/memory` and the shared KB vault that agent uses under `/api/v1/agents/:agentId/shared-kb`. Independent of the files API. A particular agent still answers `404` with `code: "shared_kb_unavailable"` when it does not use the shared KB. |
+| `apps` | `string[]` of routes | Currently `["stats"]`: [`GET /apps/stats`](/api/apps#get-apiv1appsstats) and `GET /apps/:name/stats` (any key) report per-container stats, health and uptime. The key is absent when the gateway runs without the apps API (no apps registry). Later releases may append values. |
+| `system` | `string[]` of routes | Currently `["info"]`: [`GET /api/v1/system`](#get-apiv1system) reports the host OS, boot uptime and the gateway runtime. Admin keys only; every other key receives an empty array. |
 
 Channel identifiers are the gateway's canonical channel names — the same strings a
 session reports as its `channel` — drawn from `CHAT_CHANNELS` in
@@ -282,6 +288,35 @@ async function fetchCapabilities(base: string, key: string): Promise<GatewayCapa
 const caps = await fetchCapabilities(gatewayUrl, apiKey);
 const canInject = caps.cross_channel_message?.includes(conversation.channel) === true;
 ```
+
+---
+
+## GET /api/v1/system {#get-apiv1system}
+
+The host the gateway runs on: its OS, when it booted, and the gateway process
+itself. Built for the GetPod `/control` page, which shows the pod's OS and uptime.
+
+**Auth:** admin API key only (`401` without a key, `403` for a key that is not an
+admin key). Advertised as `capabilities.system: ["info"]`.
+
+```json
+{
+  "os": { "prettyName": "Ubuntu 24.04.1 LTS", "id": "ubuntu", "versionId": "24.04", "kernel": "6.8.0-49-generic", "arch": "x64" },
+  "host": { "bootedAt": "2026-11-27T10:02:11.000Z", "uptimeSec": 1551000 },
+  "gateway": { "version": "2.1.20", "startedAt": "2026-12-14T02:00:00.000Z", "uptimeSec": 111600, "serviceManager": "systemd" }
+}
+```
+
+| Field | Source | Notes |
+|-------|--------|-------|
+| `os.prettyName`, `os.id`, `os.versionId` | `/etc/os-release` (then `/usr/lib/os-release`) | `null` when neither file exists (macOS, Windows). Cached for 60 s. |
+| `os.kernel`, `os.arch` | `os.release()`, `process.arch` | |
+| `host.bootedAt`, `host.uptimeSec` | `/proc/uptime` | `null` where `/proc/uptime` does not exist. |
+| `gateway.version` | `package.json` | Same value as `/status` and `/api/v1/capabilities`. |
+| `gateway.startedAt`, `gateway.uptimeSec` | the gateway process | |
+| `gateway.serviceManager` | the supervisor recorded at boot | `systemd`, `pm2`, or `unknown` (started by hand). |
+
+Any value that cannot be read is `null`; nothing is guessed.
 
 ---
 

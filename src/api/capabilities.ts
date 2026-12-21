@@ -80,6 +80,31 @@ export type ProcessesCapability = (typeof PROCESSES_CAPABILITIES)[number];
 export const KNOWLEDGE_CAPABILITIES = ['memory', 'shared_kb'] as const;
 export type KnowledgeCapability = (typeof KNOWLEDGE_CAPABILITIES)[number];
 
+/**
+ * Routes of the GetPod `/control` read APIs (issue #715). `apps`: `stats` is `GET /v1/apps/stats` and
+ * `GET /v1/apps/:name/stats` (any key), advertised only when the apps API is mounted. `system`: `info` is
+ * `GET /v1/system`, which needs an admin key, so other keys get an empty array.
+ */
+export const APPS_CAPABILITIES = ['stats'] as const;
+export type AppsCapability = (typeof APPS_CAPABILITIES)[number];
+export const SYSTEM_CAPABILITIES = ['info'] as const;
+export type SystemCapability = (typeof SYSTEM_CAPABILITIES)[number];
+
+/** Which optional routers this gateway mounted; a capability is advertised only for a mounted router. */
+export interface MountedFeatures {
+  /** The apps API (`/v1/apps…`) is mounted: it needs an apps registry and installer. */
+  apps?: boolean;
+}
+
+/** The `/control` read-API tokens `apiKey` may use. Without a key (tests) the admin answer is given. */
+export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system'> {
+  const admin = !apiKey || isAdmin(apiKey);
+  return {
+    ...(features.apps ? { apps: [...APPS_CAPABILITIES] } : {}),
+    system: admin ? [...SYSTEM_CAPABILITIES] : [],
+  };
+}
+
 export interface CapabilitiesResponse {
   /** Gateway version from package.json. Informational — clients should key off `capabilities`, not parse this. */
   version: string;
@@ -90,6 +115,9 @@ export interface CapabilitiesResponse {
     sessions: SessionsCapability[];
     processes: ProcessesCapability[];
     knowledge: KnowledgeCapability[];
+    /** Absent when the apps API is not mounted. */
+    apps?: AppsCapability[];
+    system: SystemCapability[];
   };
   /** Why `files`, `git`, `sessions` and `processes` are empty; absent when the files API is usable. */
   filesUnavailable?: FilesUnavailable;
@@ -118,11 +146,16 @@ export function filesAvailability(config?: GatewayConfig, apiKey?: ApiKey): File
   };
 }
 
-export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, config?: GatewayConfig, apiKey?: ApiKey, filesRoot?: string | null): CapabilitiesResponse {
+export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, config?: GatewayConfig, apiKey?: ApiKey, filesRoot?: string | null, features: MountedFeatures = {}): CapabilitiesResponse {
   const { filesUnavailable, ...tokens } = filesAvailability(config, apiKey);
   return {
     version,
-    capabilities: { cross_channel_message: [...CROSS_CHANNEL_MESSAGE_CHANNELS], ...tokens, knowledge: [...KNOWLEDGE_CAPABILITIES] },
+    capabilities: {
+      cross_channel_message: [...CROSS_CHANNEL_MESSAGE_CHANNELS],
+      ...tokens,
+      knowledge: [...KNOWLEDGE_CAPABILITIES],
+      ...controlCapabilities(apiKey, features),
+    },
     ...(filesUnavailable ? { filesUnavailable } : {}),
     ...(!filesUnavailable && filesRoot ? { filesRoot } : {}),
   };
@@ -137,12 +170,12 @@ export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, con
  * endpoint 404s rather than serving open access. `apiKeys` is therefore always
  * the configured, non-empty key set.
  */
-export function createCapabilitiesRouter(apiKeys: ApiKey[], config?: GatewayConfig): Router {
+export function createCapabilitiesRouter(apiKeys: ApiKey[], config?: GatewayConfig, features: MountedFeatures = {}): Router {
   const router = Router();
   router.use(createApiAuthMiddleware(apiKeys));
   router.get('/v1/capabilities', async (req: Request, res: Response) => {
     const filesRoot = config && filesEnabled(config) ? await reportedRoot(resolveFilesRoot(config)) : null;
-    res.json(buildCapabilitiesResponse(GATEWAY_VERSION, config, (req as Request & { apiKey: ApiKey }).apiKey, filesRoot));
+    res.json(buildCapabilitiesResponse(GATEWAY_VERSION, config, (req as Request & { apiKey: ApiKey }).apiKey, filesRoot, features));
   });
   return router;
 }
