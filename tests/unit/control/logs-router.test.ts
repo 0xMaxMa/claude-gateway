@@ -67,7 +67,7 @@ describe('GatewayLogReader', () => {
     const reader = new GatewayLogReader(dir, () => 3);
     const first = await reader.read(parseLogQuery({ tail: '4' }, []));
     expect(first.entries.map((e) => e.message)).toEqual(['event 6', 'event 7', 'event 8', 'event 9']);
-    expect(parseLogQuery({ since: first.nextSince }, []).after).toEqual({ ino: fs.statSync(path.join(dir, 'gateway.log')).ino, offset: fs.statSync(path.join(dir, 'gateway.log')).size });
+    expect(parseLogQuery({ since: first.nextSince }, []).after).toMatchObject({ ino: fs.statSync(path.join(dir, 'gateway.log')).ino, offset: fs.statSync(path.join(dir, 'gateway.log')).size });
     expect(first.nextBefore).toBeTruthy();
     const seen = [...first.entries];
     let cursor = first.nextBefore;
@@ -166,6 +166,21 @@ describe('GatewayLogReader', () => {
     const lost = await reader.read(parseLogQuery({ since: next.nextSince! }, []));
     expect(lost.entries.map((e) => e.message)).toEqual(['event 5', 'event 6']);
     expect(lost.truncated).toBe(true);
+  });
+
+  it('does not mistake a new file that reused the inode number for the cursor file', async () => {
+    write('gateway.log', range(0, 4).map((i) => rec(i)));
+    const reader = new GatewayLogReader(dir, () => 0);
+    const st = fs.statSync(path.join(dir, 'gateway.log'));
+    // A cursor for the same inode but another file (different birth time), as after delete + recreate.
+    const reused = Buffer.from(JSON.stringify({ i: st.ino, b: st.birthtimeMs - 5000, o: 10 })).toString('base64url');
+    const follow = await reader.read(parseLogQuery({ since: reused }, []));
+    expect(follow.entries.map((e) => e.message)).toEqual(range(0, 4).map((i) => `event ${i}`));
+    expect(follow.truncated).toBe(true);
+    // An offset past the end of the file cannot name it either.
+    const past = Buffer.from(JSON.stringify({ i: st.ino, o: st.size + 100 })).toString('base64url');
+    expect((await reader.read(parseLogQuery({ since: past }, []))).truncated).toBe(true);
+    expect(await reader.read(parseLogQuery({ before: reused }, []))).toMatchObject({ entries: [], nextBefore: null });
   });
 
   it('never returns a half-written last line, and returns it once complete', async () => {
