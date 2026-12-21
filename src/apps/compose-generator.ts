@@ -374,6 +374,8 @@ export function generateCompose(
       restart: 'unless-stopped',
       cap_drop: ['ALL'],
       env_file: '.env',
+      // Bound the container log on disk; GET /v1/apps/:name/logs reads it (issue #684).
+      logging: { driver: 'json-file', options: { 'max-size': '10m', 'max-file': '3' } },
     };
 
     // Allow explicitly declared caps back (whitelist only)

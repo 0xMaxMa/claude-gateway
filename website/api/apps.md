@@ -20,6 +20,7 @@ Manage Docker-compose apps installed on the gateway. Apps can be sourced from th
 | `GET` | `/api/v1/apps/jobs/:jobId` | Key | Poll install/update job status + logs |
 | `GET` | `/api/v1/apps/stats` | Key | Per-container stats, health and uptime for every installed app |
 | `GET` | `/api/v1/apps/:name/stats` | Key | The same for one app |
+| `GET` | `/api/v1/apps/:name/logs` | Admin | Bounded, redacted tail of one service's container log |
 | `GET` | `/api/v1/apps/:name` | Key | Get installed app info |
 | `DELETE` | `/api/v1/apps/:name` | Admin | Uninstall app (docker down + cleanup) |
 | `POST` | `/api/v1/apps/:name/start` | Admin | Start stopped app |
@@ -386,6 +387,49 @@ sample metadata merged in: `{ sampledAt, stale, engine, name, status, containers
 `404` when the app is not installed. It shares the same 5 s cache.
 
 ---
+
+## GET /api/v1/apps/:name/logs {#get-apiv1appsnamelogs}
+
+The newest lines of one service's container log, redacted. Built for the GetPod
+`/control` log modal.
+
+**Auth:** admin API key only (`401` without a key, `403` for any other key).
+Advertised as `"logs"` in `capabilities.apps`, for admin keys only.
+
+| Query | Default | Meaning |
+|-------|---------|---------|
+| `service` | — | Compose service name. Required when the app has more than one service; optional for a single-service app. |
+| `tail` | `200` | Newest lines to return, at most `1000` (larger values are clamped). |
+| `since` | — | RFC 3339 time. Only lines docker received at or after it. Pass the previous `nextSince` to follow. |
+| `stream` | both | `stdout` or `stderr`. |
+
+```json
+{
+  "name": "n8n",
+  "service": "web",
+  "lines": [
+    { "ts": "2026-12-15T08:59:58.123Z", "stream": "stdout", "text": "server listening on :5678" }
+  ],
+  "truncated": false,
+  "nextSince": "2026-12-15T08:59:58.124Z",
+  "redacted": true
+}
+```
+
+- Lines are oldest first. `ts` is docker's receive time at millisecond precision (`null` if docker printed none). `stream` is the real stream, because the route reads `docker logs` with stdout and stderr kept apart.
+- **Redaction:** every `text` passes the gateway's secret rules: bearer and `Authorization` values, `Cookie`/`Set-Cookie` values, `*_TOKEN`/`*_SECRET`/`*_KEY`/`PASSWORD`-style assignments, URL userinfo, `sk-…` keys and long opaque tokens. Ids or hashes of 32+ characters are also masked as `«redacted-token»`; that over-redaction is deliberate.
+- **Bounds:** a line is cut at 4 KiB, a response at 256 KiB (oldest lines dropped first, `truncated: true`), and docker gets 5 s. Nothing is cached or written to disk.
+- **Follow** is cursor polling, not a stream: call again every 2–3 s with `since=<nextSince>`. `nextSince` is the newest returned time + 1 ms (or your `since` when nothing new arrived), so two lines docker stamped within the same millisecond across two polls can be missed.
+- **No level filter.** Container output has no level field, and guessing one from words in the text is a heuristic this gateway does not use. `level=` answers `400 unsupported_filter`; filter by `stream` instead.
+- Retention is whatever docker keeps. Apps installed or updated from this release on use the `json-file` driver with `max-size: 10m` and `max-file: 3`; existing apps keep their current settings until they are reinstalled or updated.
+
+| Status | Body `error` | When |
+|--------|--------------|------|
+| `200` | — | Also when the app has no containers yet (`lines: []`). A stopped container's last lines are still returned. |
+| `400` | `invalid_tail`, `invalid_since`, `invalid_stream`, `invalid_service`, `unsupported_filter` | Bad query. |
+| `400` | `service_required` | The app has several services; the body lists them in `services`. |
+| `404` | — / `service_not_found` | The app is not installed, or it has no such service (`services` lists the real ones). |
+| `503` | `logs_unavailable` | Docker is missing, failed or timed out. Docker's own error text is never returned. |
 
 ## GET /api/v1/apps/:name {#get-apiv1appsname}
 

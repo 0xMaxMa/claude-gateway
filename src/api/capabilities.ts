@@ -82,26 +82,33 @@ export type KnowledgeCapability = (typeof KNOWLEDGE_CAPABILITIES)[number];
 
 /**
  * Routes of the GetPod `/control` read APIs (issue #715). `apps`: `stats` is `GET /v1/apps/stats` and
- * `GET /v1/apps/:name/stats` (any key), advertised only when the apps API is mounted. `system`: `info` is
- * `GET /v1/system`, which needs an admin key, so other keys get an empty array.
+ * `GET /v1/apps/:name/stats` (any key); `logs` is `GET /v1/apps/:name/logs` (admin key). The key is
+ * advertised only when the apps API is mounted. `system`: `info` is `GET /v1/system`. `logs`: the
+ * `GET /v1/logs` sources, `gateway` and `agent`. Admin-only tokens are left out for other keys.
  */
-export const APPS_CAPABILITIES = ['stats'] as const;
+export const APPS_CAPABILITIES = ['stats', 'logs'] as const;
 export type AppsCapability = (typeof APPS_CAPABILITIES)[number];
+const APPS_ADMIN_ONLY: readonly AppsCapability[] = ['logs'];
 export const SYSTEM_CAPABILITIES = ['info'] as const;
 export type SystemCapability = (typeof SYSTEM_CAPABILITIES)[number];
+export const LOGS_CAPABILITIES = ['gateway', 'agent'] as const;
+export type LogsCapability = (typeof LOGS_CAPABILITIES)[number];
 
 /** Which optional routers this gateway mounted; a capability is advertised only for a mounted router. */
 export interface MountedFeatures {
   /** The apps API (`/v1/apps…`) is mounted: it needs an apps registry and installer. */
   apps?: boolean;
+  /** `GET /v1/logs` is mounted: it needs a configured log directory. */
+  logs?: boolean;
 }
 
 /** The `/control` read-API tokens `apiKey` may use. Without a key (tests) the admin answer is given. */
-export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system'> {
+export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system' | 'logs'> {
   const admin = !apiKey || isAdmin(apiKey);
   return {
-    ...(features.apps ? { apps: [...APPS_CAPABILITIES] } : {}),
+    ...(features.apps ? { apps: APPS_CAPABILITIES.filter((t) => admin || !APPS_ADMIN_ONLY.includes(t)) } : {}),
     system: admin ? [...SYSTEM_CAPABILITIES] : [],
+    logs: admin && features.logs ? [...LOGS_CAPABILITIES] : [],
   };
 }
 
@@ -118,6 +125,7 @@ export interface CapabilitiesResponse {
     /** Absent when the apps API is not mounted. */
     apps?: AppsCapability[];
     system: SystemCapability[];
+    logs: LogsCapability[];
   };
   /** Why `files`, `git`, `sessions` and `processes` are empty; absent when the files API is usable. */
   filesUnavailable?: FilesUnavailable;
