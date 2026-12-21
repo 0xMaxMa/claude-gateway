@@ -353,7 +353,7 @@ Advertised as `capabilities.logs: ["gateway", "agent"]`.
 | `source` | `gateway` | `gateway`, or `agent:<agentId>` for an agent configured on this gateway. Session logs are not exposed. |
 | `tail` | `200` | Entries per page, at most `1000`. |
 | `before` | — | The `nextBefore` of an earlier response: the next older page. |
-| `since` | — | RFC 3339 time: only entries at or after it. Pass the previous `nextSince` to follow. |
+| `since` | — | An RFC 3339 time (only entries at or after it), or the previous response's `nextSince` to follow. |
 | `level` | — | Minimum level: `debug`, `info`, `warn` or `error`. Read from the record's own `level` field. |
 | `q` | — | Case-insensitive substring of the message or data, at most 200 characters. Matched after redaction, so a masked secret cannot be searched for. |
 
@@ -364,17 +364,18 @@ Advertised as `capabilities.logs: ["gateway", "agent"]`.
     { "ts": "2026-12-15T08:59:58.123Z", "level": "warn", "message": "telegram poll retry", "data": { "attempt": 2 } }
   ],
   "nextBefore": "eyJpIjoxMjM0LCJvIjo1Njc4fQ",
-  "nextSince": "2026-12-15T08:59:58.124Z",
+  "nextSince": "eyJpIjoxMjM0LCJvIjo5OTAwfQ",
   "truncated": false,
   "redacted": true
 }
 ```
 
 - Entries are oldest first. A line that is not a log record comes back as `{ ts: null, level: null, message }`; a line over 64 KiB is replaced by a placeholder.
-- **Redaction:** `message` and every string inside `data` pass the same rules as [container logs](/api/apps#get-apiv1appsnamelogs). A `data` field whose name is a credential (`token`, `apiKey`, `*_SECRET`, `password`, `cookie`, `authorization`, `*_URL`, …) is replaced whole by `«redacted»`, and values nested deeper than four levels are flattened to one redacted string.
+- **Redaction:** `message` and every string inside `data` pass the same rules as [container logs](/api/apps#get-apiv1appsnamelogs). A `data` field whose name is a credential (`token`, `apiKey`, `privateKey`, `secretKey`, `webhookUrl`, `*_SECRET`, `password`, `cookie`, `authorization`, upper-case `*_KEY`/`*_URL`, …, matched as words in any of camelCase, snake_case or kebab-case) is replaced whole by `«redacted»`, and values nested deeper than four levels are flattened to one redacted string.
 - **Paging:** `nextBefore` is opaque. It names a position in a file by inode, so it stays valid when the log rotates (`x.log` → `x.log.1`); once that generation is deleted the next page is empty with `nextBefore: null`. `nextBefore` is `null` when the oldest kept entry has been returned.
 - **Bounds:** at most 8 MiB is read per request and at most 256 KiB returned. When a bound stops the page early, `truncated` is `true` and `nextBefore` continues from where reading stopped.
-- **Follow:** call again every 2–3 s with `since=<nextSince>`. If more than `tail` entries arrived since the last poll, the newest `tail` are returned and `truncated` is `true` (a gap).
+- **Follow:** call again every 2–3 s with `since=<nextSince>`. `nextSince` is opaque: it names the end of the newest complete line when the response was made (by inode, so it survives rotation), and the next call returns exactly the entries written after it — none lost or repeated, even within one millisecond. If more than `tail` entries arrived since the last poll, the newest `tail` are returned and `truncated` is `true` (a gap); `truncated` is also `true` when the cursor's file was deleted by rotation before the poll. A line still being written is not returned until it is complete.
+- **Rotation during a request** is detected (every generation is opened, then the names are checked again) and the read is retried on a fresh snapshot, so a page never mixes files or contains blank filler. After three attempts the route answers `503 logs_busy`.
 - **Retention** follows `gateway.logs` (default 16 MiB × 3 rotated files per stream, files untouched for 14 days are deleted). Older entries are gone.
 - `Cache-Control: no-store`; nothing is cached or written by this route.
 
@@ -383,6 +384,7 @@ Advertised as `capabilities.logs: ["gateway", "agent"]`.
 | `200` | — | Also for an agent that has not logged anything yet (`entries: []`). |
 | `400` | `invalid_source`, `invalid_tail`, `invalid_cursor`, `invalid_since`, `invalid_level`, `invalid_q` | Bad query. |
 | `404` | `source_not_found` | `agent:<id>` names no configured agent. |
+| `503` | `logs_busy` | The log rotated or was truncated during every read attempt; retry. |
 
 ## GET /api/v1/agents/:agentId/usage {#get-apiv1agentsagentidusage}
 

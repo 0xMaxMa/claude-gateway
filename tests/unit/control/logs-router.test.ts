@@ -67,7 +67,7 @@ describe('GatewayLogReader', () => {
     const reader = new GatewayLogReader(dir, () => 3);
     const first = await reader.read(parseLogQuery({ tail: '4' }, []));
     expect(first.entries.map((e) => e.message)).toEqual(['event 6', 'event 7', 'event 8', 'event 9']);
-    expect(first.nextSince).toBe(new Date(Date.parse('2026-12-15T08:00:09Z') + 1).toISOString());
+    expect(parseLogQuery({ since: first.nextSince }, []).after).toEqual({ ino: fs.statSync(path.join(dir, 'gateway.log')).ino, offset: fs.statSync(path.join(dir, 'gateway.log')).size });
     expect(first.nextBefore).toBeTruthy();
     const seen = [...first.entries];
     let cursor = first.nextBefore;
@@ -130,7 +130,79 @@ describe('GatewayLogReader', () => {
     expect(gap.entries.map((e) => e.message)).toEqual(['event 8', 'event 9']);
     expect(gap.truncated).toBe(true);
     const idle = await reader.read(parseLogQuery({ since: '2026-12-16T00:00:00.000Z' }, []));
-    expect(idle).toMatchObject({ entries: [], nextSince: '2026-12-16T00:00:00.000Z', truncated: false });
+    expect(idle).toMatchObject({ entries: [], truncated: false });
+    expect(idle.nextSince).toBe(res.nextSince);
+  });
+
+  it('follows by cursor without losing or repeating lines written in the same millisecond (#724 review)', async () => {
+    const same = (n: number) => JSON.stringify({ ts: '2026-12-15T08:00:00.123Z', level: 'info', message: `same-ms ${n}` });
+    write('gateway.log', [same(0), same(1)]);
+    const reader = new GatewayLogReader(dir, () => 0);
+    const first = await reader.read(parseLogQuery({ since: '2026-12-15T08:00:00.123Z' }, []));
+    expect(first.entries.map((e) => e.message)).toEqual(['same-ms 0', 'same-ms 1']);
+    fs.appendFileSync(path.join(dir, 'gateway.log'), `${same(2)}\n${same(3)}\n`);
+    const second = await reader.read(parseLogQuery({ since: first.nextSince! }, []));
+    expect(second.entries.map((e) => e.message)).toEqual(['same-ms 2', 'same-ms 3']);
+    expect(second.truncated).toBe(false);
+    const third = await reader.read(parseLogQuery({ since: second.nextSince! }, []));
+    expect(third).toMatchObject({ entries: [], truncated: false, nextSince: second.nextSince });
+  });
+
+  it('follows a cursor across a rotation, and flags a gap once its file is gone', async () => {
+    write('gateway.log', range(0, 3).map((i) => rec(i)));
+    const reader = new GatewayLogReader(dir, () => 1);
+    const first = await reader.read(parseLogQuery({}, []));
+    fs.appendFileSync(path.join(dir, 'gateway.log'), `${rec(3)}\n`);
+    fs.renameSync(path.join(dir, 'gateway.log'), path.join(dir, 'gateway.log.1'));
+    write('gateway.log', [rec(4)]);
+    const next = await reader.read(parseLogQuery({ since: first.nextSince! }, []));
+    expect(next.entries.map((e) => e.message)).toEqual(['event 3', 'event 4']);
+    expect(next.truncated).toBe(false);
+    // Two more rotations delete the cursor's file (maxFiles 1): what was in between is lost, and said so.
+    fs.renameSync(path.join(dir, 'gateway.log'), path.join(dir, 'gateway.log.1'));
+    write('gateway.log', [rec(5)]);
+    fs.renameSync(path.join(dir, 'gateway.log'), path.join(dir, 'gateway.log.1'));
+    write('gateway.log', [rec(6)]);
+    const lost = await reader.read(parseLogQuery({ since: next.nextSince! }, []));
+    expect(lost.entries.map((e) => e.message)).toEqual(['event 5', 'event 6']);
+    expect(lost.truncated).toBe(true);
+  });
+
+  it('never returns a half-written last line, and returns it once complete', async () => {
+    const full = rec(1);
+    fs.writeFileSync(path.join(dir, 'gateway.log'), `${rec(0)}\n${full.slice(0, 20)}`);
+    const reader = new GatewayLogReader(dir, () => 0);
+    const first = await reader.read(parseLogQuery({}, []));
+    expect(first.entries.map((e) => e.message)).toEqual(['event 0']);
+    fs.appendFileSync(path.join(dir, 'gateway.log'), `${full.slice(20)}\n`);
+    const next = await reader.read(parseLogQuery({ since: first.nextSince! }, []));
+    expect(next.entries.map((e) => e.message)).toEqual(['event 1']);
+  });
+
+  it('retakes the snapshot when the log rotates mid-request, so no line is from the wrong file or blank (#724 review)', async () => {
+    write('gateway.log.1', range(0, 3).map((i) => rec(i)));
+    write('gateway.log', range(3, 6).map((i) => rec(i)));
+    const reader = new GatewayLogReader(dir, () => 2);
+    const realOpen = fs.promises.open;
+    let rotated = false;
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+      const handle = await realOpen(...args);
+      if (!rotated && String(args[0]).endsWith('gateway.log')) {
+        // Rotate right after the newest file was opened, before the older names are.
+        rotated = true;
+        fs.renameSync(path.join(dir, 'gateway.log.1'), path.join(dir, 'gateway.log.2'));
+        fs.renameSync(path.join(dir, 'gateway.log'), path.join(dir, 'gateway.log.1'));
+        write('gateway.log', [rec(6)]);
+      }
+      return handle;
+    });
+    try {
+      const res = await reader.read(parseLogQuery({ tail: '100' }, []));
+      expect(rotated).toBe(true);
+      expect(res.entries.map((e) => e.message)).toEqual(range(0, 7).map((i) => `event ${i}`));
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('answers a missing file with an empty page', async () => {
