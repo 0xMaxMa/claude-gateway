@@ -6,6 +6,7 @@ import { presentedResponseError } from '../orchestration/response-errors';
 import { ChannelMediaError } from '../orchestration/channel-media-error';
 import { payloadHash, type AcceptInput } from '../orchestration/store';
 import { channelScope } from '../orchestration/identity';
+import { awaitingDeviceAccess } from '../orchestration/tasks/automation-session';
 import type { VoiceScope } from '../voice/scope';
 import type { VoiceTurnHints } from '../voice/session';
 import { ORCHESTRATION_DEFAULTS } from '../orchestration/config';
@@ -40,6 +41,7 @@ import { TelegramReceiver } from '../telegram/receiver';
 import { DiscordReceiver } from '../discord/receiver';
 import { LineReplyManager } from './line-reply-manager';
 import { SlackClient } from '../api/slack-client';
+import { toSlackMrkdwn } from '../slack/mrkdwn';
 import { WhatsAppCloudClient } from '../api/whatsapp-cloud-client';
 import { WhatsAppManager, type WhatsAppStatus } from '../whatsapp/manager';
 import { DEFAULT_WHATSAPP_ACCOUNT_ID, resolveWhatsAppAccounts } from '../config/whatsapp-accounts';
@@ -296,6 +298,11 @@ export class AgentRunner extends EventEmitter {
   // cleared when a top-level message arrives so a later fallback doesn't leak
   // into a stale thread.
   private readonly slackThreadTs = new Map<string, string>();
+  // Slack only: ts of the latest inbound message per chat — the one the webhook
+  // router put the ⏳ ack reaction on (getpod#3499). The slack_reply tool clears
+  // it itself; replies that go out through writeAutoForward (the no-tool-call
+  // fallback, command replies, error notices) clear it here once they post.
+  private readonly slackAckTs = new Map<string, string>();
   private receiver: TelegramReceiver | null = null;
   private discordReceiver: DiscordReceiver | null = null;
   private discordCommandConfig = '';
@@ -752,7 +759,7 @@ export class AgentRunner extends EventEmitter {
       scope = { agentId: this.agentConfig.id, agentSessionId: sessionId, source: 'api', accountId: principalId, chatId, threadKey: '', principalId };
     }
     const orchestration = await this.getOrchestration();
-    const accepted = orchestration.submitInput({ scope, text, model, metadata:{executionTaskId, ...(hints?.fastAck ? { fastAck: true } : {})}, modality: 'live_voice', ingressKey: `utterance:${utteranceId}`,
+    const accepted = orchestration.submitInput({ scope, text, model, metadata:{executionTaskId, ...(hints?.fastAck ? { fastAck: true } : {}), ...(hints?.voiceStop ? { voiceStop: true } : {})}, modality: 'live_voice', ingressKey: `utterance:${utteranceId}`,
       ...(voiceScope.kind === 'telegram' ? { trustedChannelMember: true } : {}) }, { execute: allowTools, writeMemory: false }, undefined, onMark);
     // The browser refreshes history on utterance.accepted, before inference finishes.
     await orchestration.flushHistory();
@@ -780,17 +787,28 @@ export class AgentRunner extends EventEmitter {
     // Full retained result, with worker-only skill context removed by status().
     return { ...runtime.tasks.status(task.conversationId, principalId, taskId)[0], ...detail };
   }
-  /** Provisional: returns the pause id so releaseVoicePause can undo it if the speech yields no command. */
-  async pauseVoiceExecution(sessionId:string,principalId:string,taskId:string):Promise<string|undefined> {
+  /** Provisional: returns the pause id so releaseVoicePause can undo it if the speech yields no command.
+   *  `stop`: the user said stop (taskSpeechKind): it pauses during the access wait and a settling command too. */
+  async pauseVoiceExecution(sessionId:string,principalId:string,taskId:string,stop=false):Promise<string|undefined> {
     const runtime=await this.getOrchestration();
     const detail=runtime.taskControls.detail(sessionId,principalId,taskId);
     const task=runtime.store.task(taskId)!;
     if(task.executionControl?.action==='pause'&&['pending','paused'].includes(task.executionControl.phase))return;
     if(!['queued','starting','running','interrupting'].includes(task.state))return;
-    if(!runtime.tasks.voicePauseApplies(detail.taskId))return;
+    // Waiting for device access is not acting: a pause there interrupts the round before it starts.
+    if(!stop&&(awaitingDeviceAccess(task)||!runtime.tasks.voicePauseApplies(detail.taskId)))return;
     const id=randomUUID();
     runtime.controlTask(sessionId,principalId,detail.taskId,{id,action:'pause',expectedRevision:task.revision});
     return id;
+  }
+  /** Whether the computer task live voice targets acts now (it runs, waits for device access, or holds this speech's
+   *  provisional pause `pauseId`): the voice router then has the words classified (taskSpeechKind) before they reach it. */
+  async voiceTaskActing(sessionId:string,principalId:string,taskId:string,pauseId?:string):Promise<boolean> {
+    const runtime=await this.getOrchestration();
+    try{runtime.taskControls.detail(sessionId,principalId,taskId);}catch{return false;}
+    const task=runtime.store.task(taskId);
+    if(task?.gatewayTarget?.adapter!=='computer')return false;
+    return ['queued','starting','running','interrupting'].includes(task.state)||(!!pauseId&&task.executionControl?.id===pauseId&&task.executionControl.action==='pause');
   }
   /** Speech that produced no command (empty, muted or lost) resumes the task,
    * but only if this voice pause is still the latest control. */
@@ -1204,6 +1222,8 @@ export class AgentRunner extends EventEmitter {
             const threadTs = meta['thread_ts'];
             if (threadTs) this.slackThreadTs.set(chatId, threadTs);
             else this.slackThreadTs.delete(chatId);
+            const ackTs = meta['message_id'];
+            if (ackTs) this.slackAckTs.set(chatId, ackTs);
           }
 
           // WhatsApp: remember which linked number this chat last came in on,
@@ -4049,7 +4069,17 @@ export class AgentRunner extends EventEmitter {
         // Reply in-thread when the last inbound message was threaded (mirrors
         // the slack_reply tool's thread_id behavior); top-level otherwise.
         const threadTs = this.slackThreadTs.get(chatId);
-        void this.slackOutbound.postMessage(chatId, text, threadTs).catch((err: unknown) => {
+        const outbound = this.slackOutbound;
+        // Agents write standard Markdown; Slack needs mrkdwn (getpod#3500).
+        void outbound.postMessage(chatId, toSlackMrkdwn(text), threadTs).then((sent) => {
+          // The reply is visible: clear the ⏳ the webhook added on receipt
+          // (getpod#3499). Best-effort, like the slack_reply tool's removal.
+          const ackTs = this.slackAckTs.get(chatId);
+          if (sent.ok && ackTs) {
+            this.slackAckTs.delete(chatId);
+            void outbound.removeReaction(chatId, ackTs).catch(() => {});
+          }
+        }).catch((err: unknown) => {
           this.logger.warn('Slack auto-forward failed', {
             chatId,
             error: err instanceof Error ? err.message : String(err),
