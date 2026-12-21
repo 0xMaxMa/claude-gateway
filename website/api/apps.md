@@ -377,9 +377,11 @@ older gateways do not have the key and answer this path with the app lookup's `4
 
 Unknown is always `null` (or `none` for health), never `0`.
 
-An app literally named `stats` is still listed here and in `GET /api/v1/apps`, but
-`GET /api/v1/apps/stats` returns this report rather than that app's entry (the same
-holds for an app named `registry`).
+A new app cannot be named after a fixed segment of these routes (`stats`, `registry`,
+`jobs`, `install`, `inspect`, `housekeeping`): the install job fails with a "reserved"
+error. An app with such a name installed by an older gateway still works and is listed
+here and in `GET /api/v1/apps`, but `GET /api/v1/apps/stats` returns this report rather
+than that app's entry; read it with `GET /api/v1/apps/stats/stats`.
 
 ## GET /api/v1/apps/:name/stats {#get-apiv1appsnamestats}
 
@@ -419,8 +421,8 @@ Advertised as `"logs"` in `capabilities.apps`, for admin keys only.
 
 - Lines are oldest first. `ts` is docker's receive time at millisecond precision (`null` if docker printed none). `stream` is the real stream, because the route reads `docker logs` with stdout and stderr kept apart.
 - **Redaction:** every `text` passes the gateway's secret rules: bearer and `Authorization` values, `Cookie`/`Set-Cookie` values, `*_TOKEN`/`*_SECRET`/`*_KEY`/`PASSWORD`-style assignments, URL userinfo, `sk-…` keys and long opaque tokens. Ids or hashes of 32+ characters are also masked as `«redacted-token»`; that over-redaction is deliberate.
-- **Bounds:** a line is cut at 4 KiB, a response at 256 KiB (oldest lines dropped first, `truncated: true`), and docker gets 5 s. When docker prints more than the read cap (very long lines), the newest lines are kept and `truncated` is `true`. Nothing is cached or written to disk.
-- **Follow** is cursor polling, not a stream: call again every 2–3 s with `since=<nextSince>`. `nextSince` is an opaque cursor (treat it as a string): it names the newest returned line's exact docker timestamp and the lines already returned at that instant, so lines docker stamped in the same instant across two polls are neither missed nor repeated. When nothing new arrived it is your `since` unchanged.
+- **Bounds:** a line is redacted whole, then cut at 4 KiB; a response is cut at 256 KiB (oldest lines dropped first, `truncated: true`), and docker gets 5 s. When docker prints more than the read cap (very long lines), the newest lines are kept and `truncated` is `true`. Nothing is cached or written to disk.
+- **Follow** is cursor polling, not a stream: call again every 2–3 s with `since=<nextSince>`. `nextSince` is an opaque cursor (treat it as a string): it names the newest returned line's exact docker timestamp and the lines already returned at that instant, so lines docker stamped in the same instant across two polls are neither missed nor repeated. When nothing new arrived it is your `since` unchanged. If more than `tail` lines arrived since the last poll, the newest `tail` are returned and `truncated` is `true` (a gap), as in [`GET /api/v1/logs`](/api/system#get-apiv1logs).
 - **No level filter.** Container output has no level field, and guessing one from words in the text is a heuristic this gateway does not use. `level=` answers `400 unsupported_filter`; filter by `stream` instead.
 - Retention is whatever docker keeps. Apps installed or updated from this release on use the `json-file` driver with `max-size: 10m` and `max-file: 3`; existing apps keep their current settings until they are reinstalled or updated.
 

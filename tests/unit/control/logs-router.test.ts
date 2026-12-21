@@ -172,8 +172,8 @@ describe('GatewayLogReader', () => {
     write('gateway.log', range(0, 4).map((i) => rec(i)));
     const reader = new GatewayLogReader(dir, () => 0);
     const st = fs.statSync(path.join(dir, 'gateway.log'));
-    // A cursor for the same inode but another file (different birth time), as after delete + recreate.
-    const reused = Buffer.from(JSON.stringify({ i: st.ino, b: st.birthtimeMs - 5000, o: 10 })).toString('base64url');
+    // A cursor for the same inode but another file (other first bytes), as after delete + recreate.
+    const reused = Buffer.from(JSON.stringify({ i: st.ino, h: 'AAAAAAAAAAAAAAAA', n: 64, o: 10 })).toString('base64url');
     const follow = await reader.read(parseLogQuery({ since: reused }, []));
     expect(follow.entries.map((e) => e.message)).toEqual(range(0, 4).map((i) => `event ${i}`));
     expect(follow.truncated).toBe(true);
@@ -181,6 +181,58 @@ describe('GatewayLogReader', () => {
     const past = Buffer.from(JSON.stringify({ i: st.ino, o: st.size + 100 })).toString('base64url');
     expect((await reader.read(parseLogQuery({ since: past }, []))).truncated).toBe(true);
     expect(await reader.read(parseLogQuery({ before: reused }, []))).toMatchObject({ entries: [], nextBefore: null });
+  });
+
+  it('keeps a follow cursor valid when the reported birth time changes on every write (no statx) (#724 review)', async () => {
+    // Without statx, Node reports ctime as birthtimeMs, so it moves with every append.
+    write('gateway.log', range(0, 2).map((i) => rec(i)));
+    const realOpen = fs.promises.open;
+    let tick = 0;
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+      const handle = await realOpen(...args);
+      const realStat = handle.stat.bind(handle);
+      handle.stat = (async (opts?: fs.StatOptions) => {
+        const st = (await realStat(opts as fs.StatOptions & { bigint?: false })) as fs.Stats;
+        st.birthtimeMs = st.ctimeMs + ++tick;
+        return st;
+      }) as typeof handle.stat;
+      return handle;
+    });
+    try {
+      const reader = new GatewayLogReader(dir, () => 0);
+      const first = await reader.read(parseLogQuery({}, []));
+      fs.appendFileSync(path.join(dir, 'gateway.log'), `${rec(2)}\n`);
+      const next = await reader.read(parseLogQuery({ since: first.nextSince! }, []));
+      expect(next.entries.map((e) => e.message)).toEqual(['event 2']);
+      expect(next.truncated).toBe(false);
+      const idle = await reader.read(parseLogQuery({ since: next.nextSince! }, []));
+      expect(idle).toMatchObject({ entries: [], truncated: false });
+      // Paging back with nextBefore works the same way.
+      const page = await reader.read(parseLogQuery({ tail: '1' }, []));
+      const older = await reader.read(parseLogQuery({ tail: '1', before: page.nextBefore! }, []));
+      expect(older.entries.map((e) => e.message)).toEqual(['event 1']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fails with an error, not an empty page, when a log file cannot be opened for a reason other than ENOENT', async () => {
+    write('gateway.log', [rec(0)]);
+    const realOpen = fs.promises.open;
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+      if (String(args[0]).endsWith('gateway.log')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      return realOpen(...args);
+    });
+    try {
+      await expect(new GatewayLogReader(dir, () => 3).read(parseLogQuery({}, []))).rejects.toMatchObject({ code: 'EACCES' });
+      const a = express();
+      a.use('/api', createLogsRouter(keys, new GatewayLogReader(dir, () => 3), () => []));
+      const res = await request(a).get('/api/v1/logs').set('X-Api-Key', 'admin-key');
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'logs_failed' });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('never returns a half-written last line, and returns it once complete', async () => {

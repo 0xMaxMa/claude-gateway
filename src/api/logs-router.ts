@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import type { FileHandle } from 'fs/promises';
 import * as path from 'path';
@@ -19,8 +20,9 @@ import { isLogLevel, LogLevel, loggingConfig } from '../logger';
  * entries, and {@link LOG_QUERY_MAX_RESPONSE_BYTES} of output.
  *
  * Paging: `nextBefore` is an opaque cursor naming a byte offset in a file by its
- * inode. A rename keeps the inode, so the cursor stays valid when the file
- * rotates between two requests; it only expires when that generation is deleted.
+ * inode and a hash of its first bytes. A rename keeps both, so the cursor stays
+ * valid when the file rotates between two requests; it only expires when that
+ * generation is deleted.
  * Follow: `nextSince` is the same kind of cursor naming the end of the newest
  * complete line at response time; passed back as `since`, exactly the lines
  * written after it are returned, with no time-based gap or repeat. `since` also
@@ -91,31 +93,52 @@ class LogChangedError extends Error {}
 /** Snapshot attempts before answering 503. */
 const READ_ATTEMPTS = 3;
 
-/**
- * A position in one log file. The file is named by inode plus birth time: a deleted
- * file's inode number can be handed to the next file created (ext4 does this), so the
- * inode alone would let a cursor match a different, newer file.
- */
-interface FilePos { ino: number; born?: number; offset: number }
+/** Bytes at the start of a log file that, hashed, tell two files with the same inode number apart. */
+const HEAD_BYTES = 256;
 
-function encodeCursor(pos: FilePos): string {
-  return Buffer.from(JSON.stringify({ i: pos.ino, b: pos.born, o: pos.offset })).toString('base64url');
+/**
+ * A position in one log file. The file is named by inode plus a hash of its first
+ * `headLen` bytes: a deleted file's inode number can be handed to the next file created
+ * (ext4 does this), so the inode alone would let a cursor match a different, newer file.
+ * The logger only appends, so the bytes a file starts with never change, and they differ
+ * between files (the first record's timestamp). Birth time is not used: without statx Node
+ * reports the change time there, which moves on every write and would expire every cursor.
+ */
+interface FilePos { ino: number; head?: string; headLen?: number; offset: number }
+
+function headHash(head: Buffer): string {
+  return createHash('sha256').update(head).digest('base64url').slice(0, 16);
 }
 
-/** True when `pos` names generation `g`: same inode, same birth time (when the filesystem reports one), offset inside it. */
-function names(pos: FilePos, g: { ino: number; born: number; size: number }): boolean {
-  return pos.ino === g.ino && (pos.born === undefined || g.born === 0 || pos.born === g.born) && pos.offset <= g.size;
+/** A cursor position at `offset` of generation `g`. */
+function posIn(g: Generation, offset: number): FilePos {
+  return { ino: g.ino, head: g.headId, headLen: g.head.length, offset };
+}
+
+function encodeCursor(pos: FilePos): string {
+  return Buffer.from(JSON.stringify({ i: pos.ino, h: pos.head, n: pos.headLen, o: pos.offset })).toString('base64url');
+}
+
+/** True when `pos` names generation `g`: same inode, same first bytes, offset inside it. */
+function names(pos: FilePos, g: Generation): boolean {
+  if (pos.ino !== g.ino || pos.offset > g.size) return false;
+  if (pos.head === undefined || pos.headLen === undefined) return true;
+  if (pos.headLen === g.head.length) return pos.head === g.headId;
+  return pos.headLen < g.head.length && headHash(g.head.subarray(0, pos.headLen)) === pos.head;
 }
 
 function decodeCursor(raw: string): FilePos | null {
   try {
-    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { i?: unknown; b?: unknown; o?: unknown };
-    if (v.b !== undefined && !(typeof v.b === 'number' && Number.isFinite(v.b))) return null;
-    if (Number.isSafeInteger(v.i) && Number.isSafeInteger(v.o) && (v.o as number) >= 0) return { ino: v.i as number, born: v.b as number | undefined, offset: v.o as number };
+    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { i?: unknown; h?: unknown; n?: unknown; o?: unknown };
+    if (!Number.isSafeInteger(v.i) || !Number.isSafeInteger(v.o) || (v.o as number) < 0) return null;
+    const pos: FilePos = { ino: v.i as number, offset: v.o as number };
+    if (v.h === undefined && v.n === undefined) return pos;
+    if (typeof v.h !== 'string' || !/^[A-Za-z0-9_-]{16}$/.test(v.h)) return null;
+    if (!Number.isSafeInteger(v.n) || (v.n as number) < 0 || (v.n as number) > HEAD_BYTES) return null;
+    return { ...pos, head: v.h, headLen: v.n as number };
   } catch {
-    // fall through
+    return null;
   }
-  return null;
 }
 
 /** Validate the query; `agentIds` is the live list of configured agents. */
@@ -186,7 +209,8 @@ export function toEntry(line: string): LogEntryOut {
   return entry;
 }
 
-interface Generation { file: string; ino: number; born: number; size: number; fd: FileHandle }
+/** One open log file; `head` is its first {@link HEAD_BYTES} bytes and `headId` their hash. */
+interface Generation { file: string; ino: number; head: Buffer; headId: string; size: number; fd: FileHandle }
 
 /** One line read backwards, with the byte offset where it starts. */
 interface BackLine { text: string; start: number; tooLong: boolean }
@@ -275,15 +299,21 @@ export class GatewayLogReader {
         let fd: FileHandle;
         try {
           fd = await fs.open(file, 'r');
-        } catch {
-          continue; // missing generation
+        } catch (err) {
+          // Only a missing generation is skipped; EACCES, EMFILE, EIO… are real failures (5xx).
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw err;
         }
         const st = await fd.stat().catch(() => null);
         if (!st || !st.isFile()) {
           await fd.close();
           continue;
         }
-        out.push({ file, ino: st.ino, born: st.birthtimeMs, size: st.size, fd });
+        const head = Buffer.alloc(Math.min(st.size, HEAD_BYTES));
+        out.push({ file, ino: st.ino, head, headId: '', size: st.size, fd });
+        // Shorter than the size promised: the file was truncated in place.
+        if (head.length > 0 && (await fd.read(head, 0, head.length, 0)).bytesRead !== head.length) throw new LogChangedError();
+        out[out.length - 1].headId = headHash(head);
       }
       for (const gen of out) {
         const now = await fs.stat(gen.file).catch(() => null);
@@ -319,7 +349,7 @@ export class GatewayLogReader {
 
   private async readSnapshot(query: LogQuery, gens: Generation[]): Promise<LogQueryResponse> {
     const headEnd = gens.length > 0 ? await completeEnd(gens[0].fd, gens[0].size) : 0;
-    const nextSince = gens.length > 0 ? encodeCursor({ ino: gens[0].ino, born: gens[0].born, offset: headEnd }) : (query.sinceRaw ?? null);
+    const nextSince = gens.length > 0 ? encodeCursor(posIn(gens[0], headEnd)) : (query.sinceRaw ?? null);
     const following = query.since !== undefined || query.after !== undefined;
     let startGen = 0;
     let startOffset = headEnd;
@@ -347,7 +377,7 @@ export class GatewayLogReader {
       // In follow-by-cursor mode, lines of the cursor's file that start before its offset were already returned.
       const floor = query.after && names(query.after, gen) ? query.after.offset : undefined;
       if (floor !== undefined) reachedAfter = true;
-      cursor = { ino: gen.ino, born: gen.born, offset: end };
+      cursor = posIn(gen, end);
       for await (const line of readBackwards(gen.fd, end, budget)) {
         const seen = floor !== undefined && line.start < floor;
         const entry: LogEntryOut | null = seen
@@ -380,7 +410,7 @@ export class GatewayLogReader {
           bytes += size;
           collected.push(entry);
         }
-        cursor = { ino: gen.ino, born: gen.born, offset: line.start };
+        cursor = posIn(gen, line.start);
       }
       if (budget.left <= 0 && cursor.offset > (floor ?? 0)) {
         // Scan cap hit mid-file: more may be older; the cursor resumes there.
@@ -392,7 +422,7 @@ export class GatewayLogReader {
       if (budget.left <= 0 && g < gens.length - 1) {
         truncated = true;
         exhausted = false;
-        cursor = { ino: gens[g + 1].ino, born: gens[g + 1].born, offset: gens[g + 1].size };
+        cursor = posIn(gens[g + 1], gens[g + 1].size);
         break;
       }
     }

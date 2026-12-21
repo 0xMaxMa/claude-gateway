@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readPendingWork } from '../../../src/orchestration/pending-work';
 import { createMemoryOverviewRouter, OverviewAgent } from '../../../src/api/memory-overview-router';
 import { createWorkspaceRouter, workspaceFileEtag } from '../../../src/api/workspace-router';
+import { contentHash } from '../../../src/api/content-hash';
 import { apiPrincipal } from '../../../src/orchestration/identity';
 import type { AgentConfig, ApiKey } from '../../../src/types';
 
@@ -179,10 +180,37 @@ describe('workspace file ETag / If-Match', () => {
     expect(stale.status).toBe(412);
     expect(stale.body).toEqual({ error: 'etag_mismatch', message: 'MEMORY.md changed since it was read', etag: workspaceFileEtag('v2') });
     expect(fs.readFileSync(path.join(workspace, 'MEMORY.md'), 'utf8')).toBe('v2');
-    expect((await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', `W/${workspaceFileEtag('v2')}`).send({ content: 'v4' })).status).toBe(200);
+    expect((await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', `"nope", ${workspaceFileEtag('v2')}`).send({ content: 'v4' })).status).toBe(200);
     expect((await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', '*').send({ content: 'v5' })).status).toBe(200);
     expect((await request(app()).put(url).set('X-Api-Key', 'scoped-key').send({ content: 'v6' })).status).toBe(200);
     expect(fs.readFileSync(path.join(workspace, 'MEMORY.md'), 'utf8')).toBe('v6');
+  });
+
+  it('refuses a weak tag: If-Match uses strong comparison (#724 review)', async () => {
+    fs.writeFileSync(path.join(workspace, 'MEMORY.md'), 'v1');
+    const weak = await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', `W/${workspaceFileEtag('v1')}`).send({ content: 'v2' });
+    expect(weak.status).toBe(412);
+    expect(fs.readFileSync(path.join(workspace, 'MEMORY.md'), 'utf8')).toBe('v1');
+  });
+
+  it('fails If-Match: * when the file does not exist, and creates it with the tag GET served (#724 review)', async () => {
+    const star = await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', '*').send({ content: 'new' });
+    expect(star.status).toBe(412);
+    expect(star.body).toMatchObject({ error: 'etag_mismatch', message: 'MEMORY.md does not exist' });
+    expect(fs.existsSync(path.join(workspace, 'MEMORY.md'))).toBe(false);
+    // GET of a missing file tags empty content; writing with that tag creates the file.
+    const empty = await request(app()).get(url).set('X-Api-Key', 'scoped-key');
+    const created = await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', empty.headers.etag).send({ content: 'new' });
+    expect(created.status).toBe(200);
+    expect(fs.readFileSync(path.join(workspace, 'MEMORY.md'), 'utf8')).toBe('new');
+  });
+
+  it('uses the knowledge note API content tag, quoted, and accepts it bare', async () => {
+    fs.writeFileSync(path.join(workspace, 'MEMORY.md'), 'v1');
+    expect(workspaceFileEtag('v1')).toBe(`"${contentHash('v1')}"`);
+    expect(contentHash('v1')).toMatch(/^[0-9a-f]{16}$/);
+    const bare = await request(app()).put(url).set('X-Api-Key', 'scoped-key').set('If-Match', contentHash('v1')).send({ content: 'v2' });
+    expect(bare.status).toBe(200);
   });
 
   it('keeps the write permission check ahead of the ETag check', async () => {

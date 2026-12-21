@@ -27,9 +27,10 @@
 import { Router, Request, Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
-import { createHash, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { AgentConfig, ApiKey, GatewayConfig } from '../types';
 import { createApiAuthMiddleware, canAccessAgent, canWriteAgent } from './auth';
+import { contentHash } from './content-hash';
 import {
   ArchiveDB,
   archiveDbPath,
@@ -120,9 +121,6 @@ function atomicWrite(dir: string, abs: string, content: string): void {
   }
 }
 
-function etagOf(content: string): string {
-  return createHash('sha256').update(content).digest('hex').slice(0, 16);
-}
 
 interface NoteMeta {
   id: string;
@@ -489,7 +487,7 @@ export function createKnowledgeRouter(
           content,
           size: st.size,
           updated: st.mtime.toISOString(),
-          etag: etagOf(content),
+          etag: contentHash(content),
         });
       } catch (err) {
         fail(res, err, 'read note');
@@ -534,8 +532,8 @@ export function createKnowledgeRouter(
             return;
           }
           previous = fs.readFileSync(p.abs, 'utf8');
-          if (typeof body.base_etag === 'string' && body.base_etag !== etagOf(previous)) {
-            res.status(409).json({ error: 'Note changed since it was loaded', code: 'conflict', etag: etagOf(previous) });
+          if (typeof body.base_etag === 'string' && body.base_etag !== contentHash(previous)) {
+            res.status(409).json({ error: 'Note changed since it was loaded', code: 'conflict', etag: contentHash(previous) });
             return;
           }
         }
@@ -545,7 +543,7 @@ export function createKnowledgeRouter(
         res.status(previous === null ? 201 : 200).json({
           id,
           created: previous === null,
-          etag: etagOf(body.content),
+          etag: contentHash(body.content),
           content_loss_percent: loss,
           ...(loss !== null && loss >= CONTENT_LOSS_WARN_PERCENT
             ? { warning: `This edit removed ~${loss}% of the note's previous lines.` }

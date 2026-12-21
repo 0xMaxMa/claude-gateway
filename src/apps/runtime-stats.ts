@@ -242,10 +242,14 @@ export class AppRuntimeStats {
     let containers: InspectedContainer[] = [];
     if (ids.length > 0) {
       const inspect = await this.run(['inspect', ...ids], { timeoutMs: DOCKER_TIMEOUT_MS });
+      if (inspect.truncated) throw new Error('docker inspect output cut off');
       // A container removed between ps and inspect makes inspect exit 1 but still print the rest.
       let parsed: unknown;
       try { parsed = JSON.parse(inspect.stdout || '[]'); } catch { throw new Error('docker inspect output unreadable'); }
       if (!Array.isArray(parsed)) throw new Error('docker inspect output unreadable');
+      // A non-zero exit that printed nothing is the engine failing (daemon gone between ps and
+      // inspect), not a container removed mid-call: never report that as `engine: "ok"`.
+      if (inspect.status !== 0 && parsed.length === 0) throw new Error('docker inspect failed');
       containers = parsed.map(mapInspect).filter((c): c is InspectedContainer => c !== null);
     }
 

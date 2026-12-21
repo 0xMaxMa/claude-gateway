@@ -15,8 +15,8 @@ import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
  * text would be a keyword heuristic, which this repository does not use
  * (AGENTS.md, issue #629).
  *
- * Nothing is cached or persisted; every line passes {@link redactLine} before it
- * leaves this module.
+ * Nothing is cached or persisted; every line passes {@link redactLine}, whole,
+ * before it is cut to {@link LOGS_MAX_LINE_BYTES} and leaves this module.
  *
  * Over the read cap, the newest lines are kept (`docker logs` prints oldest first,
  * so the runner keeps the tail of its output).
@@ -26,14 +26,19 @@ import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
  * at that instant. Passed back as `since`, docker is asked for lines at or after
  * that instant (inclusive) and the fingerprinted ones are dropped, so lines
  * docker stamped in the same instant across two polls are neither lost nor
- * repeated. `since` also accepts an RFC 3339 time (inclusive).
+ * repeated. `since` also accepts an RFC 3339 time (inclusive). When more than
+ * `tail` lines arrived since the cursor, the oldest are dropped and `truncated`
+ * is set, as `GET /v1/logs` does for a follow gap.
  */
 
 export const LOGS_DEFAULT_TAIL = 200;
 export const LOGS_MAX_TAIL = 1000;
 /** Response cap; older lines are dropped first and `truncated` is set. */
 export const LOGS_MAX_RESPONSE_BYTES = 256 * 1024;
-/** Per-line cap, applied before redaction so a huge line cannot blow the budget. */
+/**
+ * Per-line cap, applied after redaction: cutting first could leave the head of a secret
+ * too short for the rules to recognise, and show it.
+ */
 export const LOGS_MAX_LINE_BYTES = 4 * 1024;
 const DOCKER_TIMEOUT_MS = 5_000;
 /** Raw read cap: enough for {@link LOGS_MAX_TAIL} full-size lines. */
@@ -174,7 +179,12 @@ function timestampNs(head: string): bigint {
 
 type ParsedLine = ContainerLogLine & { order: number; ns: bigint | null };
 
-/** Split `docker logs --timestamps` output into lines tagged with `stream`. */
+/** Redact a whole line, then cap it. */
+function cleanLine(text: string): string {
+  return capLine(redactLine(text));
+}
+
+/** Split `docker logs --timestamps` output into redacted, capped lines tagged with `stream`. */
 export function parseDockerLogLines(text: string, stream: LogStream): ParsedLine[] {
   const out: ParsedLine[] = [];
   const rows = text.split('\n');
@@ -185,9 +195,9 @@ export function parseDockerLogLines(text: string, stream: LogStream): ParsedLine
     const head = space > 0 ? row.slice(0, space) : row;
     const ms = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(head) ? Date.parse(head) : NaN;
     if (Number.isNaN(ms)) {
-      out.push({ ts: null, stream, text: capLine(row), order, ns: null });
+      out.push({ ts: null, stream, text: cleanLine(row), order, ns: null });
     } else {
-      out.push({ ts: new Date(ms).toISOString(), stream, text: capLine(space > 0 ? row.slice(space + 1) : ''), order, ns: timestampNs(head) });
+      out.push({ ts: new Date(ms).toISOString(), stream, text: cleanLine(space > 0 ? row.slice(space + 1) : ''), order, ns: timestampNs(head) });
     }
   });
   return out;
@@ -242,7 +252,10 @@ export class ContainerLogs {
     }
 
     const since = query.since ? sinceCursor(query.since) : undefined;
-    const args = ['logs', '--timestamps', '--tail', String(query.tail)];
+    // Following: ask for one line more than fits, plus the cursor's already-seen lines that come
+    // back again, so more new lines than `tail` shows up as an overflow instead of a silent cut.
+    const dockerTail = since ? query.tail + since.seen.length + 1 : query.tail;
+    const args = ['logs', '--timestamps', '--tail', String(dockerTail)];
     // Inclusive: lines stamped exactly at the cursor come back and are deduped below.
     if (since) args.push('--since', dockerSince(since.ns));
     args.push(target.id);
@@ -264,7 +277,7 @@ export class ContainerLogs {
       ...parseDockerLogLines(res.stdout, 'stdout'),
       ...parseDockerLogLines(res.stderr, 'stderr'),
     ];
-    if (query.stream) lines = lines.filter((l) => l.stream === query.stream);
+    const rawCount = lines.length;
     // Interleave the two streams by time; within one stream keep docker's order.
     lines.sort((a, b) => {
       if (a.ns !== null && b.ns !== null && a.ns !== b.ns) return a.ns < b.ns ? -1 : 1;
@@ -286,6 +299,12 @@ export class ContainerLogs {
     }
 
     let truncated = res.truncated;
+    // Docker filled the whole `--tail` it was asked for: older lines after the cursor may be cut
+    // (`--tail` counts both streams, so this is judged before the stream filter).
+    if (since && rawCount >= dockerTail) truncated = true;
+    if (query.stream) lines = lines.filter((l) => l.stream === query.stream);
+    // More new lines than fit: the oldest are dropped below.
+    if (since && lines.length > query.tail) truncated = true;
     if (lines.length > query.tail) {
       lines = lines.slice(lines.length - query.tail);
     }
@@ -294,7 +313,7 @@ export class ContainerLogs {
     let newestSeen: string[] = [];
     let bytes = 0;
     for (let i = lines.length - 1; i >= 0; i--) {
-      const line: ContainerLogLine = { ts: lines[i].ts, stream: lines[i].stream, text: redactLine(lines[i].text) };
+      const line: ContainerLogLine = { ts: lines[i].ts, stream: lines[i].stream, text: lines[i].text };
       const size = Buffer.byteLength(line.text, 'utf8') + 64;
       if (bytes + size > LOGS_MAX_RESPONSE_BYTES) {
         truncated = true;

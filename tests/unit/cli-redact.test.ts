@@ -206,3 +206,21 @@ describe('PR #724 final fixes: lower-case and snake field names (R2), escaped qu
     expect(JSON.parse(JSON.parse(redactLine(trailing)).body)).toEqual({ cookie: '«redacted»', ok: 2 });
   });
 });
+
+describe('PR #724 review fixes: credential field names past the depth limit', () => {
+  it('drops credential fields that sit at or below REDACT_MAX_DEPTH', () => {
+    const leaf = { clientSecret: 'CS-leak-1', accessToken: 'AT-leak-2', privateKey: 'PK-leak-3', list: [{ client_secret: 'CS-leak-4' }], keep: 'visible' };
+    const out = redactValue({ a: { b: { c: { d: leaf, e: { f: { g: leaf } } } } } });
+    const json = JSON.stringify(out);
+    for (const secret of ['CS-leak-1', 'AT-leak-2', 'PK-leak-3', 'CS-leak-4']) expect(json).not.toContain(secret);
+    expect(json).toContain('visible');
+    // The flattened subtree is still valid JSON with the field names in place.
+    const flat = (out as { a: { b: { c: { d: string } } } }).a.b.c.d;
+    expect(JSON.parse(flat)).toEqual({ clientSecret: '«redacted»', accessToken: '«redacted»', privateKey: '«redacted»', list: [{ client_secret: '«redacted»' }], keep: 'visible' });
+  });
+
+  it('keeps array items past the depth limit (indices are not field names)', () => {
+    const out = redactValue({ a: { b: { c: { d: ['one', 'two'] } } } }) as { a: { b: { c: { d: string } } } };
+    expect(JSON.parse(out.a.b.c.d)).toEqual(['one', 'two']);
+  });
+});

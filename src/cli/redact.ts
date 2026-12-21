@@ -202,20 +202,31 @@ export function isSecretKeyName(key: string): boolean {
 const REDACT_MAX_DEPTH = 4;
 
 /**
+ * Serialise a value nested past {@link REDACT_MAX_DEPTH}. The key-name rule still applies at
+ * every level (the replacer sees each key, however deep), so a `clientSecret` the line rules
+ * would not recognise is dropped before the line rules run over the result.
+ */
+function redactFlattened(value: unknown): string {
+  try {
+    const json = JSON.stringify(value, function (this: unknown, key: string, item: unknown) {
+      // Array indices are keys too; only object field names can name a credential.
+      return key !== '' && !Array.isArray(this) && isSecretKeyName(key) ? '«redacted»' : item;
+    });
+    return redactLine(json ?? '');
+  } catch {
+    return '«unserialisable»';
+  }
+}
+
+/**
  * Redact a structured log value: every string passes {@link redactLine}, every field whose
  * name {@link isSecretKeyName} is replaced wholesale, and anything nested deeper than
- * {@link REDACT_MAX_DEPTH} is serialised and redacted as one line.
+ * {@link REDACT_MAX_DEPTH} is serialised (with the same key rule) and redacted as one line.
  */
 export function redactValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') return redactLine(value);
   if (value === null || typeof value !== 'object') return value;
-  if (depth >= REDACT_MAX_DEPTH) {
-    try {
-      return redactLine(JSON.stringify(value));
-    } catch {
-      return '«unserialisable»';
-    }
-  }
+  if (depth >= REDACT_MAX_DEPTH) return redactFlattened(value);
   if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {

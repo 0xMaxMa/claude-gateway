@@ -69,7 +69,8 @@ describe('parseContainerLogsQuery', () => {
 
 describe('parseDockerLogLines', () => {
   it('splits the timestamp, keeps untimestamped lines, and caps long lines', () => {
-    const long = 'x'.repeat(LOGS_MAX_LINE_BYTES + 100);
+    // Words, not one long token: a 4 KiB run of one character would be redacted as a token.
+    const long = 'x '.repeat(LOGS_MAX_LINE_BYTES);
     const lines = parseDockerLogLines(`2026-12-15T08:59:50.1Z hello\nno timestamp here\n2026-12-15T08:59:51Z ${long}\n`, 'stdout');
     expect(lines[0]).toMatchObject({ ts: '2026-12-15T08:59:50.100Z', text: 'hello', stream: 'stdout' });
     expect(lines[1]).toMatchObject({ ts: null, text: 'no timestamp here' });
@@ -105,7 +106,8 @@ describe('ContainerLogs.tail', () => {
   it('passes since through and filters by stream', async () => {
     const fake = fakeDocker({ stdout: STDOUT, stderr: STDERR });
     const res = await new ContainerLogs(fake.run).tail('n8n', { tail: 10, since: '2026-12-15T08:59:00.000Z', stream: 'stderr' });
-    expect(fake.calls[1]).toEqual(['logs', '--timestamps', '--tail', '10', '--since', `${Date.parse('2026-12-15T08:59:00Z') / 1000}.000000000`, 'c-web']);
+    // Following asks for one line more than fits, to see an overflow.
+    expect(fake.calls[1]).toEqual(['logs', '--timestamps', '--tail', '11', '--since', `${Date.parse('2026-12-15T08:59:00Z') / 1000}.000000000`, 'c-web']);
     expect(res.lines).toHaveLength(1);
     expect(res.lines[0].stream).toBe('stderr');
   });
@@ -177,7 +179,8 @@ describe('ContainerLogs.tail', () => {
     const since = parseContainerLogsQuery({ since: p1.nextSince }).since!;
     const second = fakeDocker({ stdout: `${t} a\n${t} b\n${t} c\n2026-12-15T08:59:58.123456790Z d\n` });
     const p2 = await new ContainerLogs(second.run).tail('n8n', { tail: 100, since });
-    expect(second.calls[1]).toEqual(['logs', '--timestamps', '--tail', '100', '--since', `${Date.parse('2026-12-15T08:59:58Z') / 1000}.123456789`, 'c-web']);
+    // 100 + the 2 seen lines that come back again + 1 to see an overflow.
+    expect(second.calls[1]).toEqual(['logs', '--timestamps', '--tail', '103', '--since', `${Date.parse('2026-12-15T08:59:58Z') / 1000}.123456789`, 'c-web']);
     expect(p2.lines.map((l) => l.text)).toEqual(['c', 'd']);
     // Poll 3: nothing new; the cursor is echoed.
     const third = fakeDocker({ stdout: '2026-12-15T08:59:58.123456790Z d\n' });
@@ -193,6 +196,52 @@ describe('ContainerLogs.tail', () => {
     expect(p2.lines.map((l) => l.text)).toEqual(['b']);
     const p3 = await new ContainerLogs(fakeDocker({ stdout: `${t} a\n${t} b\n` }).run).tail('n8n', { tail: 100, since: p2.nextSince! });
     expect(p3.lines).toEqual([]);
+  });
+
+  it('redacts a whole line before cutting it, so the head of a token at the cut is not shown (#724 review)', async () => {
+    const token = 'T0k3nAbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+    // The token starts 19 bytes before the per-line cap: cut first, only 19 chars would remain, under the 32-char rule.
+    const prefix = `${'x '.repeat((LOGS_MAX_LINE_BYTES - 20) / 2)} `;
+    expect(prefix.length).toBe(LOGS_MAX_LINE_BYTES - 19);
+    const res = await new ContainerLogs(fakeDocker({ stdout: `2026-12-15T08:59:50.000000000Z ${prefix}${token} tail\n` }).run).tail('n8n', { tail: 10 });
+    expect(res.lines).toHaveLength(1);
+    expect(res.lines[0].text).not.toContain(token.slice(0, 12));
+    expect(Buffer.byteLength(res.lines[0].text)).toBeLessThanOrEqual(LOGS_MAX_LINE_BYTES + 3);
+    // Same through the parser used by every read.
+    expect(parseDockerLogLines(`${prefix}${token}\n`, 'stdout')[0].text).not.toContain(token.slice(0, 12));
+  });
+
+  it('sets truncated when more lines than tail arrived since the follow cursor (#724 review)', async () => {
+    const since = '2026-12-15T08:59:00.000Z';
+    const three = ['50.1', '51.1', '52.1'].map((s, i) => `2026-12-15T08:59:${s}00000000Z line${i}`).join('\n') + '\n';
+    // tail 2: docker is asked for 3 and fills it, so older lines may have been cut.
+    const over = fakeDocker({ stdout: three });
+    const r1 = await new ContainerLogs(over.run).tail('n8n', { tail: 2, since });
+    expect(over.calls[1]).toContain('3');
+    expect(r1.lines.map((l) => l.text)).toEqual(['line1', 'line2']);
+    expect(r1.truncated).toBe(true);
+    // tail 3: everything since the cursor fits.
+    const r2 = await new ContainerLogs(fakeDocker({ stdout: three }).run).tail('n8n', { tail: 3, since });
+    expect(r2.lines).toHaveLength(3);
+    expect(r2.truncated).toBe(false);
+    // A cursor with seen lines: those come back and are not counted as new.
+    const t = '2026-12-15T08:59:52.100000000Z';
+    const p1 = await new ContainerLogs(fakeDocker({ stdout: `${t} line2\n` }).run).tail('n8n', { tail: 1 });
+    const r3 = await new ContainerLogs(fakeDocker({ stdout: `${t} line2\n2026-12-15T08:59:53Z line3\n` }).run).tail('n8n', { tail: 1, since: p1.nextSince! });
+    expect(r3.lines.map((l) => l.text)).toEqual(['line3']);
+    expect(r3.truncated).toBe(false);
+    // The initial (non-follow) tail is a window, not a gap.
+    const r4 = await new ContainerLogs(fakeDocker({ stdout: three }).run).tail('n8n', { tail: 3 });
+    expect(r4.truncated).toBe(false);
+  });
+
+  it('flags a follow gap for one stream when the other stream filled docker\'s tail', async () => {
+    // docker --tail counts both streams: newer stdout lines can push an older stderr line out.
+    const stdout = '2026-12-15T08:59:51Z o1\n2026-12-15T08:59:52Z o2\n';
+    const stderr = '2026-12-15T08:59:53Z e1\n';
+    const res = await new ContainerLogs(fakeDocker({ stdout, stderr }).run).tail('n8n', { tail: 2, since: '2026-12-15T08:59:00.000Z', stream: 'stderr' });
+    expect(res.lines.map((l) => l.text)).toEqual(['e1']);
+    expect(res.truncated).toBe(true);
   });
 
   it('caps the response size, dropping the oldest lines first', async () => {

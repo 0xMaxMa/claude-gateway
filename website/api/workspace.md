@@ -40,13 +40,19 @@ A memory file under its budget composes cleanly (no banner). Non-memory files ar
 
 Read a workspace file. Returns empty `content` if the file does not exist yet (not a 404).
 
+The response carries the file's version as `etag`, also sent as the `ETag` header
+(`Cache-Control: no-cache`). It is a strong entity-tag of the content: the same hash
+the [knowledge notes API](#knowledge-notes-api) returns as `etag`, in double quotes.
+A file that does not exist yet has the ETag of empty content. Send it back as
+`If-Match` on `PUT` to write only the version you read.
+
 ```bash
-curl -H "X-Api-Key: my-secret-key-123" \
-  http://localhost:10850/api/v1/agents/alfred/files/SOUL.md | jq
+curl -i -H "X-Api-Key: my-secret-key-123" \
+  http://localhost:10850/api/v1/agents/alfred/files/SOUL.md
 ```
 
 ```json
-{ "filename": "SOUL.md", "content": "# Soul\n\nAlfred is warm, helpful, and precise." }
+{ "filename": "SOUL.md", "content": "# Soul\n\nAlfred is warm, helpful, and precise.", "etag": "\"3f1c9a7be0d24c56\"" }
 ```
 
 ---
@@ -61,17 +67,28 @@ Write a workspace file. Requires write access to the agent. Max 1MB.
 |-------|----------|-------------|
 | `content` | Yes | Full file content as a string |
 
+**Optional precondition (`If-Match` header).** Without it the write is unconditional.
+With it, the file is written only when the precondition holds (RFC 9110):
+
+| `If-Match` | Holds when |
+|------------|------------|
+| `"<etag>"` (or a comma-separated list) | One listed tag equals the current ETag. Comparison is strong: a weak tag (`W/"…"`) never matches. A file that does not exist yet compares as empty content, so the ETag `GET` served for it creates the file. The note API's unquoted form is accepted too. |
+| `*` | The file exists. Use it to update, never create. |
+
 ```bash
 curl -X PUT \
   -H "X-Api-Key: admin-key-456" \
   -H "Content-Type: application/json" \
+  -H 'If-Match: "3f1c9a7be0d24c56"' \
   -d '{"content": "# Soul\n\nAlfred is warm, helpful, and precise."}' \
   http://localhost:10850/api/v1/agents/alfred/files/SOUL.md | jq
 ```
 
 ```json
-{ "filename": "SOUL.md", "message": "File saved. CLAUDE.md will auto-reload." }
+{ "filename": "SOUL.md", "message": "File saved. CLAUDE.md will auto-reload.", "etag": "\"9b2e41d07ac35f18\"" }
 ```
+
+The new `etag` is also sent as the `ETag` header.
 
 **Error responses:**
 
@@ -81,6 +98,11 @@ curl -X PUT \
 | 400 | Content exceeds 1MB |
 | 403 | Key has no write access to agent |
 | 404 | Agent not found |
+| 412 | `If-Match` did not hold. Body `{ "error": "etag_mismatch", "message", "etag": <current ETag> }`; the file is left untouched. |
+
+The note API reports a stale `base_etag` with `409 code:"conflict"` because it is a body
+field; this route uses the HTTP `If-Match` header, whose failure status is `412`. Gateways
+that advertise `etag` in `capabilities.memory_overview` support `If-Match`; older ones ignore it.
 
 ---
 

@@ -138,6 +138,42 @@ describe('AppRuntimeStats', () => {
     }
   });
 
+  it('does not report engine ok when docker inspect fails after ps answered (#724 review)', async () => {
+    let now = NOW;
+    let inspectDown = false;
+    const good = fakeDocker(ROWS, STATS);
+    const run: DockerRun = async (args, o) => {
+      // The daemon goes away between `docker ps` and `docker inspect`: inspect exits 1 and prints `[]`.
+      if (inspectDown && args[0] === 'inspect') return { stdout: '[]\n', stderr: 'Cannot connect to the Docker daemon', status: 1, truncated: false };
+      return good.run(args, o);
+    };
+    inspectDown = true;
+    const fresh = new AppRuntimeStats(source(apps), run, () => now);
+    const res = await fresh.all();
+    expect(res.engine).toBe('unreachable');
+    // With a good sample in hand, the failure serves it as stale instead of empty containers.
+    inspectDown = false;
+    const s = new AppRuntimeStats(source(apps), run, () => now);
+    await s.all();
+    inspectDown = true;
+    now += STATS_TTL_MS + 1;
+    const stale = await s.all();
+    expect(stale.stale).toBe(true);
+    expect(stale.apps[0].containers).toHaveLength(2);
+  });
+
+  it('keeps the containers inspect did print when one was removed between ps and inspect', async () => {
+    const good = fakeDocker(ROWS, STATS);
+    const run: DockerRun = async (args, o) => {
+      if (args[0] !== 'inspect') return good.run(args, o);
+      const rows = ROWS.filter((r) => args.includes(r.Id) && r.Id !== 'bbb222bbb222bbb2');
+      return { stdout: JSON.stringify(rows), stderr: 'Error: No such object: bbb222bbb222bbb2', status: 1, truncated: false };
+    };
+    const res = await new AppRuntimeStats(source(apps), run, () => NOW).all();
+    expect(res.engine).toBe('ok');
+    expect(res.apps[0].containers.map((c) => c.service)).toEqual(['web']);
+  });
+
   it('serves the last good sample marked stale when a later refresh fails, then gives up after a minute', async () => {
     let now = NOW;
     let broken = false;

@@ -1,9 +1,10 @@
 import { Router, Request, Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
-import { createHash, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { AgentConfig, ApiKey } from '../types';
 import { createApiAuthMiddleware, canAccessAgent, canWriteAgent } from './auth';
+import { contentHash } from './content-hash';
 
 const MAX_FILE_SIZE = 1 * 1024 * 1024; // 1MB
 
@@ -21,19 +22,37 @@ const FILENAME_RE = /^[A-Z][A-Z0-9_-]*\.md$/i;
 type AuthedRequest = Request & { apiKey: ApiKey };
 
 /**
- * Strong ETag of a workspace file's content (`""` for a file that does not exist yet),
- * so an editor can refuse to overwrite a change it has not seen (issue #718).
+ * Strong ETag of a workspace file's content, so an editor can refuse to overwrite a change
+ * it has not seen (issue #718): the note API's content tag ({@link contentHash}), quoted as
+ * an HTTP entity-tag. A file that does not exist yet is served as empty content and tagged
+ * as such.
  */
 export function workspaceFileEtag(content: string): string {
-  return `"sha256-${createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 32)}"`;
+  return `"${contentHash(content)}"`;
 }
 
-function readContent(filePath: string): string {
+/** The file's content, or null when it does not exist yet. */
+function readContent(filePath: string): string | null {
   try {
     return fs.readFileSync(filePath, 'utf-8');
   } catch {
-    return ''; // File doesn't exist yet — empty content (not an error)
+    return null;
   }
+}
+
+/**
+ * Evaluate `If-Match` against the file (RFC 9110 §13.1.1): `*` holds only when the file
+ * exists; otherwise one of the listed tags must equal the current one by strong comparison,
+ * so a weak `W/` tag never matches. A missing file compares as empty content, matching
+ * what GET served for it. A bare tag (the note API's unquoted form) is read as quoted.
+ */
+function ifMatchHolds(header: string, current: string | null): boolean {
+  if (header.trim() === '*') return current !== null;
+  const etag = workspaceFileEtag(current ?? '');
+  return header
+    .split(',')
+    .map((t) => t.trim())
+    .some((t) => !t.startsWith('W/') && (t.startsWith('"') ? t : `"${t}"`) === etag);
 }
 
 function validateFilename(filename: string): string | null {
@@ -81,7 +100,7 @@ export function createWorkspaceRouter(
       return;
     }
 
-    const content = readContent(path.join(config.workspace, filename));
+    const content = readContent(path.join(config.workspace, filename)) ?? ''; // not created yet: empty, not an error
     const etag = workspaceFileEtag(content);
     res.set('ETag', etag);
     res.set('Cache-Control', 'no-cache');
@@ -131,11 +150,11 @@ export function createWorkspaceRouter(
     // version it read. Without If-Match the write is unconditional, as before. The read,
     // compare and write below are synchronous, so no other request can interleave.
     const ifMatch = req.get('If-Match');
-    if (ifMatch !== undefined && ifMatch.trim() !== '*') {
-      const current = workspaceFileEtag(readContent(filePath));
-      const offered = ifMatch.split(',').map((t) => t.trim().replace(/^W\//, ''));
-      if (!offered.includes(current)) {
-        res.status(412).json({ error: 'etag_mismatch', message: `${filename} changed since it was read`, etag: current });
+    if (ifMatch !== undefined) {
+      const current = readContent(filePath);
+      if (!ifMatchHolds(ifMatch, current)) {
+        const message = current === null && ifMatch.trim() === '*' ? `${filename} does not exist` : `${filename} changed since it was read`;
+        res.status(412).json({ error: 'etag_mismatch', message, etag: workspaceFileEtag(current ?? '') });
         return;
       }
     }
