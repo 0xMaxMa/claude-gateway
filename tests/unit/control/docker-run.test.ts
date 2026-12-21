@@ -28,4 +28,21 @@ describe('createBoundedRun', () => {
     const res = await run(['-e', 'process.stdout.write(process.argv[1])', '$(echo injected); ls'], { timeoutMs: 10_000 });
     expect(res.stdout).toBe('$(echo injected); ls');
   });
+
+  it("keep: 'tail' keeps the newest whole lines of each stream when over the cap (#724 review)", async () => {
+    const script = 'for (let i = 0; i < 5000; i++) { process.stdout.write(`line-${i}\\n`); process.stderr.write(`err-${i}\\n`); }';
+    const res = await run(['-e', script], { timeoutMs: 10_000, maxBytes: 1000, keep: 'tail' });
+    expect(res.truncated).toBe(true);
+    expect(res.status).toBe(0);
+    const out = res.stdout.trimEnd().split('\n');
+    expect(out[out.length - 1]).toBe('line-4999');
+    expect(out.every((l) => /^line-\d+$/.test(l))).toBe(true);
+    expect(Buffer.byteLength(res.stdout)).toBeLessThanOrEqual(1000);
+    expect(res.stderr.trimEnd().split('\n').pop()).toBe('err-4999');
+  });
+
+  it("keep: 'tail' under the cap returns everything untruncated", async () => {
+    const res = await run(['-e', 'process.stdout.write("a\\nb\\n")'], { timeoutMs: 10_000, maxBytes: 1000, keep: 'tail' });
+    expect(res).toEqual({ stdout: 'a\nb\n', stderr: '', status: 0, truncated: false });
+  });
 });

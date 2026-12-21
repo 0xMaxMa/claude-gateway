@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { redactLine } from '../cli/redact';
 import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
 
@@ -16,6 +17,16 @@ import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
  *
  * Nothing is cached or persisted; every line passes {@link redactLine} before it
  * leaves this module.
+ *
+ * Over the read cap, the newest lines are kept (`docker logs` prints oldest first,
+ * so the runner keeps the tail of its output).
+ *
+ * Follow: `nextSince` is an opaque cursor naming the newest returned line's exact
+ * docker timestamp (nanoseconds) and fingerprints of the lines already returned
+ * at that instant. Passed back as `since`, docker is asked for lines at or after
+ * that instant (inclusive) and the fingerprinted ones are dropped, so lines
+ * docker stamped in the same instant across two polls are neither lost nor
+ * repeated. `since` also accepts an RFC 3339 time (inclusive).
  */
 
 export const LOGS_DEFAULT_TAIL = 200;
@@ -44,7 +55,7 @@ export interface ContainerLogsResponse {
   service: string;
   lines: ContainerLogLine[];
   truncated: boolean;
-  /** Pass back as `since` to read only newer lines (follow mode). */
+  /** Opaque follow cursor: pass back as `since` to read only lines after these (follow mode). */
   nextSince: string | null;
   redacted: true;
 }
@@ -52,8 +63,48 @@ export interface ContainerLogsResponse {
 export interface ContainerLogsQuery {
   service?: string;
   tail: number;
+  /** An RFC 3339 time (normalised to ISO-8601) or a `nextSince` cursor. */
   since?: string;
   stream?: LogStream;
+}
+
+/** At most this many same-instant fingerprints ride in a cursor; past it the instant is skipped. */
+const MAX_CURSOR_SEEN = 64;
+const NS_PER_MS = 1_000_000n;
+const NS_PER_S = 1_000_000_000n;
+
+interface FollowCursor { ns: bigint; seen: string[] }
+
+function encodeFollowCursor(c: FollowCursor): string {
+  return Buffer.from(JSON.stringify({ t: c.ns.toString(), h: c.seen })).toString('base64url');
+}
+
+function decodeFollowCursor(raw: string): FollowCursor | null {
+  try {
+    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { t?: unknown; h?: unknown };
+    if (typeof v.t !== 'string' || !/^\d{1,25}$/.test(v.t) || !Array.isArray(v.h) || v.h.length > MAX_CURSOR_SEEN) return null;
+    if (!v.h.every((h) => typeof h === 'string' && h.length <= 32)) return null;
+    return { ns: BigInt(v.t), seen: v.h as string[] };
+  } catch {
+    return null;
+  }
+}
+
+/** The `since` value as a follow cursor: an RFC 3339 time is a cursor with nothing seen yet. */
+function sinceCursor(since: string): FollowCursor {
+  const cursor = decodeFollowCursor(since);
+  if (cursor) return cursor;
+  return { ns: BigInt(Date.parse(since)) * NS_PER_MS, seen: [] };
+}
+
+/** Docker's `--since` accepts a Unix time with nanoseconds: `<seconds>.<9 digits>`. */
+function dockerSince(ns: bigint): string {
+  return `${ns / NS_PER_S}.${(ns % NS_PER_S).toString().padStart(9, '0')}`;
+}
+
+/** Identity of one line within an instant, for follow dedupe. */
+function fingerprint(line: { stream: LogStream; text: string }): string {
+  return createHash('sha256').update(`${line.stream}\0${line.text}`).digest('base64url').slice(0, 16);
 }
 
 /** Request errors the router maps to HTTP statuses. */
@@ -84,9 +135,13 @@ export function parseContainerLogsQuery(q: Record<string, unknown>): ContainerLo
   }
   if (q.since !== undefined) {
     const raw = String(q.since);
-    const ms = Date.parse(raw);
-    if (!raw || Number.isNaN(ms)) throw new ContainerLogsError(400, 'invalid_since', 'since must be an RFC 3339 timestamp');
-    out.since = new Date(ms).toISOString();
+    if (raw && decodeFollowCursor(raw)) {
+      out.since = raw;
+    } else {
+      const ms = Date.parse(raw);
+      if (!raw || Number.isNaN(ms) || ms < 0) throw new ContainerLogsError(400, 'invalid_since', 'since must be an RFC 3339 timestamp or a nextSince value');
+      out.since = new Date(ms).toISOString();
+    }
   }
   if (q.stream !== undefined) {
     if (q.stream !== 'stdout' && q.stream !== 'stderr') throw new ContainerLogsError(400, 'invalid_stream', 'stream must be stdout or stderr');
@@ -107,9 +162,21 @@ function capLine(text: string): string {
   return `${cut.replace(/�+$/, '')}…`;
 }
 
+/** Docker's RFC 3339 timestamp (up to nanoseconds) as epoch nanoseconds. */
+function timestampNs(head: string): bigint {
+  const dot = head.indexOf('.');
+  if (dot < 0) return BigInt(Date.parse(head)) * NS_PER_MS;
+  let end = dot + 1;
+  while (end < head.length && head[end] >= '0' && head[end] <= '9') end++;
+  const fraction = head.slice(dot + 1, end).padEnd(9, '0').slice(0, 9);
+  return BigInt(Date.parse(head.slice(0, dot) + head.slice(end))) * NS_PER_MS + BigInt(fraction);
+}
+
+type ParsedLine = ContainerLogLine & { order: number; ns: bigint | null };
+
 /** Split `docker logs --timestamps` output into lines tagged with `stream`. */
-export function parseDockerLogLines(text: string, stream: LogStream): Array<ContainerLogLine & { order: number }> {
-  const out: Array<ContainerLogLine & { order: number }> = [];
+export function parseDockerLogLines(text: string, stream: LogStream): ParsedLine[] {
+  const out: ParsedLine[] = [];
   const rows = text.split('\n');
   if (rows.length > 0 && rows[rows.length - 1] === '') rows.pop();
   rows.forEach((raw, order) => {
@@ -118,9 +185,9 @@ export function parseDockerLogLines(text: string, stream: LogStream): Array<Cont
     const head = space > 0 ? row.slice(0, space) : row;
     const ms = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(head) ? Date.parse(head) : NaN;
     if (Number.isNaN(ms)) {
-      out.push({ ts: null, stream, text: capLine(row), order });
+      out.push({ ts: null, stream, text: capLine(row), order, ns: null });
     } else {
-      out.push({ ts: new Date(ms).toISOString(), stream, text: capLine(space > 0 ? row.slice(space + 1) : ''), order });
+      out.push({ ts: new Date(ms).toISOString(), stream, text: capLine(space > 0 ? row.slice(space + 1) : ''), order, ns: timestampNs(head) });
     }
   });
   return out;
@@ -174,12 +241,14 @@ export class ContainerLogs {
       target = containers[0];
     }
 
+    const since = query.since ? sinceCursor(query.since) : undefined;
     const args = ['logs', '--timestamps', '--tail', String(query.tail)];
-    if (query.since) args.push('--since', query.since);
+    // Inclusive: lines stamped exactly at the cursor come back and are deduped below.
+    if (since) args.push('--since', dockerSince(since.ns));
     args.push(target.id);
     let res: DockerRunResult;
     try {
-      res = await this.run(args, { timeoutMs: DOCKER_TIMEOUT_MS, maxBytes: DOCKER_LOGS_MAX_BYTES });
+      res = await this.run(args, { timeoutMs: DOCKER_TIMEOUT_MS, maxBytes: DOCKER_LOGS_MAX_BYTES, keep: 'tail' });
     } catch {
       throw new ContainerLogsError(503, 'logs_unavailable', 'Reading the container log timed out or failed');
     }
@@ -195,16 +264,31 @@ export class ContainerLogs {
     if (query.stream) lines = lines.filter((l) => l.stream === query.stream);
     // Interleave the two streams by time; within one stream keep docker's order.
     lines.sort((a, b) => {
-      if (a.ts && b.ts && a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
+      if (a.ns !== null && b.ns !== null && a.ns !== b.ns) return a.ns < b.ns ? -1 : 1;
       if (a.stream !== b.stream) return a.stream === 'stdout' ? -1 : 1;
       return a.order - b.order;
     });
+
+    if (since) {
+      // Drop what an earlier poll already returned: older instants, and fingerprinted lines of the cursor's instant.
+      const seen = [...since.seen];
+      lines = lines.filter((l) => {
+        if (l.ns === null || l.ns > since.ns) return true;
+        if (l.ns < since.ns) return false;
+        const i = seen.indexOf(fingerprint(l));
+        if (i < 0) return true;
+        seen.splice(i, 1);
+        return false;
+      });
+    }
 
     let truncated = res.truncated;
     if (lines.length > query.tail) {
       lines = lines.slice(lines.length - query.tail);
     }
     const kept: ContainerLogLine[] = [];
+    let newest: bigint | null = null;
+    let newestSeen: string[] = [];
     let bytes = 0;
     for (let i = lines.length - 1; i >= 0; i--) {
       const line: ContainerLogLine = { ts: lines[i].ts, stream: lines[i].stream, text: redactLine(lines[i].text) };
@@ -215,11 +299,22 @@ export class ContainerLogs {
       }
       bytes += size;
       kept.push(line);
+      const ns = lines[i].ns;
+      if (ns !== null && (newest === null || ns === newest)) {
+        newest = ns;
+        newestSeen.push(fingerprint(lines[i]));
+      }
     }
     kept.reverse();
 
-    const newest = [...kept].reverse().find((l) => l.ts !== null)?.ts ?? null;
-    const nextSince = newest ? new Date(Date.parse(newest) + 1).toISOString() : (query.since ?? null);
+    let nextSince: string | null = query.since ?? null;
+    if (newest !== null) {
+      // Lines of the same instant returned by earlier polls stay seen.
+      if (since && since.ns === newest) newestSeen = [...since.seen, ...newestSeen];
+      nextSince = newestSeen.length <= MAX_CURSOR_SEEN
+        ? encodeFollowCursor({ ns: newest, seen: newestSeen })
+        : encodeFollowCursor({ ns: newest + 1n, seen: [] });
+    }
     return { name: app, service: target.service, lines: kept, truncated, nextSince, redacted: true };
   }
 }

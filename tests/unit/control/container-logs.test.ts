@@ -58,6 +58,7 @@ describe('parseContainerLogsQuery', () => {
     [{ tail: '-1' }, 'invalid_tail'],
     [{ tail: '1e3' }, 'invalid_tail'],
     [{ since: 'yesterday' }, 'invalid_since'],
+    [{ since: Buffer.from('{"t":"x","h":[]}').toString('base64url') }, 'invalid_since'],
     [{ stream: 'both' }, 'invalid_stream'],
     [{ level: 'error' }, 'unsupported_filter'],
   ])('rejects %j with %s', (q, code) => {
@@ -93,7 +94,8 @@ describe('ContainerLogs.tail', () => {
     const text = res.lines.map((l) => l.text).join('\n');
     expect(text).not.toContain('abcdefghijklmnop');
     expect(text).not.toContain('hunter2hunter2');
-    expect(res.nextSince).toBe('2026-12-15T08:59:58.124Z');
+    expect(typeof res.nextSince).toBe('string');
+    expect(parseContainerLogsQuery({ since: res.nextSince }).since).toBe(res.nextSince);
     expect(res.truncated).toBe(false);
     // argv only, label filter for the app, container id last
     expect(fake.calls[0]).toEqual(expect.arrayContaining(['--filter', 'label=com.docker.compose.project=n8n']));
@@ -103,7 +105,7 @@ describe('ContainerLogs.tail', () => {
   it('passes since through and filters by stream', async () => {
     const fake = fakeDocker({ stdout: STDOUT, stderr: STDERR });
     const res = await new ContainerLogs(fake.run).tail('n8n', { tail: 10, since: '2026-12-15T08:59:00.000Z', stream: 'stderr' });
-    expect(fake.calls[1]).toEqual(['logs', '--timestamps', '--tail', '10', '--since', '2026-12-15T08:59:00.000Z', 'c-web']);
+    expect(fake.calls[1]).toEqual(['logs', '--timestamps', '--tail', '10', '--since', `${Date.parse('2026-12-15T08:59:00Z') / 1000}.000000000`, 'c-web']);
     expect(res.lines).toHaveLength(1);
     expect(res.lines[0].stream).toBe('stderr');
   });
@@ -139,6 +141,47 @@ describe('ContainerLogs.tail', () => {
     const err = await new ContainerLogs(fakeDocker({ logsStatus: 1 }).run).tail('n8n', { tail: 5 }).catch((e) => e);
     expect(err).toMatchObject({ status: 503 });
     expect(err.message).not.toContain('secret internals');
+  });
+
+  it('asks the runner to keep the newest output over the read cap (#724 review)', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const run: DockerRun = async (args, opts) => {
+      if (args[0] === 'ps') return ok('c-web\tweb\n');
+      seen.push({ ...opts });
+      // What a tail-keeping runner returns when over the cap: the newest lines, truncated.
+      return { stdout: '2026-12-15T08:59:59.000000000Z newest\n', stderr: '', status: 0, truncated: true };
+    };
+    const res = await new ContainerLogs(run).tail('n8n', { tail: 1000 });
+    expect(seen[0]).toMatchObject({ keep: 'tail' });
+    expect(res.truncated).toBe(true);
+    expect(res.lines.map((l) => l.text)).toEqual(['newest']);
+  });
+
+  it('follows without losing or repeating lines stamped in the same instant (#724 review)', async () => {
+    const t = '2026-12-15T08:59:58.123456789Z';
+    // Poll 1 sees two lines of instant t; poll 2 sees those again (inclusive --since) plus a third line of t and a newer one.
+    const first = fakeDocker({ stdout: `${t} a\n${t} b\n` });
+    const p1 = await new ContainerLogs(first.run).tail('n8n', { tail: 100 });
+    expect(p1.lines.map((l) => l.text)).toEqual(['a', 'b']);
+    const since = parseContainerLogsQuery({ since: p1.nextSince }).since!;
+    const second = fakeDocker({ stdout: `${t} a\n${t} b\n${t} c\n2026-12-15T08:59:58.123456790Z d\n` });
+    const p2 = await new ContainerLogs(second.run).tail('n8n', { tail: 100, since });
+    expect(second.calls[1]).toEqual(['logs', '--timestamps', '--tail', '100', '--since', `${Date.parse('2026-12-15T08:59:58Z') / 1000}.123456789`, 'c-web']);
+    expect(p2.lines.map((l) => l.text)).toEqual(['c', 'd']);
+    // Poll 3: nothing new; the cursor is echoed.
+    const third = fakeDocker({ stdout: '2026-12-15T08:59:58.123456790Z d\n' });
+    const p3 = await new ContainerLogs(third.run).tail('n8n', { tail: 100, since: p2.nextSince! });
+    expect(p3.lines).toEqual([]);
+    expect(p3.nextSince).toBe(p2.nextSince);
+  });
+
+  it('keeps the earlier seen lines in the cursor when a poll adds another line to the same instant', async () => {
+    const t = '2026-12-15T08:59:58.000000001Z';
+    const p1 = await new ContainerLogs(fakeDocker({ stdout: `${t} a\n` }).run).tail('n8n', { tail: 100 });
+    const p2 = await new ContainerLogs(fakeDocker({ stdout: `${t} a\n${t} b\n` }).run).tail('n8n', { tail: 100, since: p1.nextSince! });
+    expect(p2.lines.map((l) => l.text)).toEqual(['b']);
+    const p3 = await new ContainerLogs(fakeDocker({ stdout: `${t} a\n${t} b\n` }).run).tail('n8n', { tail: 100, since: p2.nextSince! });
+    expect(p3.lines).toEqual([]);
   });
 
   it('caps the response size, dropping the oldest lines first', async () => {
