@@ -252,8 +252,11 @@ export class ContainerLogs {
     } catch {
       throw new ContainerLogsError(503, 'logs_unavailable', 'Reading the container log timed out or failed');
     }
-    if (res.status !== 0 && !res.truncated) {
-      // Raw stderr can echo daemon internals; it never reaches the client.
+    if (res.status !== 0) {
+      // `keep: 'tail'` runs docker to the end, so a non-zero exit is docker's own failure even when
+      // the output was over the cap. Its error text goes to the same stderr as the container's, so
+      // no line of this read can be trusted as container output, and raw stderr can echo daemon
+      // internals: fail the whole read, never pass it on as log lines.
       throw new ContainerLogsError(503, 'logs_unavailable', 'Reading the container log failed');
     }
 

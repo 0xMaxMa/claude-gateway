@@ -157,6 +157,17 @@ describe('ContainerLogs.tail', () => {
     expect(res.lines.map((l) => l.text)).toEqual(['newest']);
   });
 
+  it('fails a truncated read when docker logs exits non-zero, never passing daemon text as log lines (#724 R4)', async () => {
+    const run: DockerRun = async (args) => {
+      if (args[0] === 'ps') return ok('c-web\tweb\n');
+      return { stdout: '2026-12-15T08:59:59.000000000Z newest\n', stderr: 'Error response from daemon: secret internals\n', status: 1, truncated: true };
+    };
+    const err = await new ContainerLogs(run).tail('n8n', { tail: 1000 }).catch((e) => e);
+    expect(err).toMatchObject({ status: 503, code: 'logs_unavailable' });
+    expect(JSON.stringify(err)).not.toContain('secret internals');
+    expect(err.message).not.toContain('secret internals');
+  });
+
   it('follows without losing or repeating lines stamped in the same instant (#724 review)', async () => {
     const t = '2026-12-15T08:59:58.123456789Z';
     // Poll 1 sees two lines of instant t; poll 2 sees those again (inclusive --since) plus a third line of t and a newer one.

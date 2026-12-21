@@ -58,7 +58,8 @@ export interface AppsStatsResponse {
   images?: { count: number; sizeBytes: number };
   /**
    * Docker calls that failed in this sample while the others succeeded. `stats`: the
-   * live CPU/memory/network fields are null for every container; `images`: the image
+   * live CPU/memory/network fields are null for some or all running containers (the call
+   * timed out, or exited non-zero without a row for them); `images`: the image
    * summary is the last good one, or absent. Absent when nothing degraded.
    */
   degraded?: Array<'stats' | 'images'>;
@@ -261,6 +262,9 @@ export class AppRuntimeStats {
         const stats = await this.run(['stats', '--no-stream', '--no-trunc', '--format', '{{json .}}', ...runningIds], { timeoutMs: DOCKER_TIMEOUT_MS });
         // A container that stopped mid-call fails only its own row; keep the others.
         live = parseDockerStats(stats.stdout);
+        // A non-zero exit (or a cut-off output) that left a measured container without a row
+        // means its live fields are null for a reason other than "not running": say so.
+        if ((stats.status !== 0 || stats.truncated) && runningIds.some((id) => !statsFor(live, id))) degraded.push('stats');
       } catch {
         // `docker stats` is the slowest call; when it times out, ps and inspect still
         // answered, so state, health and uptime stay real and only the live fields are null.
@@ -311,6 +315,8 @@ export class AppRuntimeStats {
     if (imageIds.length === 0) return { summary: { count: 0, sizeBytes: 0 }, failed: false };
     try {
       const res = await this.run(['image', 'inspect', '--format', '{{.Id}} {{.Size}}', ...imageIds], { timeoutMs: DOCKER_TIMEOUT_MS, maxBytes: 1024 * 1024 });
+      // A non-zero exit or a cut-off output is a partial answer: keep the last good summary.
+      if (res.status !== 0 || res.truncated) return { summary: this.images?.value, failed: true };
       let count = 0;
       let sizeBytes = 0;
       for (const line of res.stdout.split('\n')) {

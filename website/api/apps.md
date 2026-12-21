@@ -373,7 +373,7 @@ older gateways do not have the key and answer this path with the app lookup's `4
 | `startedAt`, `uptimeSec` | Only for a running container; `null` otherwise. |
 | `cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `netRxBytes`, `netTxBytes` | From `docker stats --no-stream`. `null` (never `0`) for a stopped container and for every container of an app that is `building` or restoring; no `docker stats` call is made for those. `memoryLimitBytes` is the host memory when the container has no limit. |
 | `images` | Count and total size of the images the installed apps' containers use (cached 60 s). Other compose stacks on the host are not counted. Absent if docker could not report it and there is no earlier summary. |
-| `degraded` | Present only when part of the sample failed while `docker ps`/`docker inspect` answered: `"stats"` (`docker stats` failed or timed out — state, health and uptime are real, CPU/memory/network are `null`) and/or `"images"` (`images` is the last good summary, or absent). |
+| `degraded` | Present only when part of the sample failed while `docker ps`/`docker inspect` answered: `"stats"` (`docker stats` failed, timed out, or exited non-zero without a row for a running container — state, health and uptime are real, CPU/memory/network are `null` for the containers it missed) and/or `"images"` (`images` is the last good summary, or absent). |
 
 Unknown is always `null` (or `none` for health), never `0`.
 
@@ -430,7 +430,7 @@ Advertised as `"logs"` in `capabilities.apps`, for admin keys only.
 | `400` | `invalid_tail`, `invalid_since`, `invalid_stream`, `invalid_service`, `unsupported_filter` | Bad query. |
 | `400` | `service_required` | The app has several services; the body lists them in `services`. |
 | `404` | — / `service_not_found` | The app is not installed, or it has no such service (`services` lists the real ones). |
-| `503` | `logs_unavailable` | Docker is missing, failed or timed out. Docker's own error text is never returned. |
+| `503` | `logs_unavailable` | Docker is missing, failed (any non-zero `docker logs` exit, even when the output was over the cap) or timed out. Docker's own error text is never returned, and never appears as a log line. |
 
 ## GET /api/v1/apps/:name {#get-apiv1appsname}
 

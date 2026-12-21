@@ -177,6 +177,32 @@ describe('AppRuntimeStats', () => {
     expect(res.apps[0].containers.find((c) => c.service === 'web')!.cpuPercent).toBe(1.8);
   });
 
+  it('marks stats and images degraded when docker exits non-zero without timing out (#724 R5)', async () => {
+    const base = fakeDocker(ROWS, STATS);
+    const run: DockerRun = async (args, opts) => {
+      if (args[0] === 'stats') return { stdout: '', stderr: 'Error response from daemon', status: 1, truncated: false };
+      if (args[0] === 'image') return { stdout: '', stderr: 'Error: No such image', status: 1, truncated: false };
+      return base.run(args, opts);
+    };
+    const res = await new AppRuntimeStats(source([entry('n8n')]), run, () => NOW).all();
+    expect(res.engine).toBe('ok');
+    expect(res.degraded).toEqual(['stats', 'images']);
+    expect(res.images).toBeUndefined();
+    const web = res.apps[0].containers.find((c) => c.service === 'web')!;
+    expect(web).toMatchObject({ state: 'running', cpuPercent: null, memoryBytes: null });
+  });
+
+  it('keeps stats undegraded when a non-zero docker stats exit still returned every running container', async () => {
+    const base = fakeDocker(ROWS, STATS);
+    const run: DockerRun = async (args, opts) => {
+      if (args[0] === 'stats') return { ...(await base.run(args, opts)), status: 1 };
+      return base.run(args, opts);
+    };
+    const res = await new AppRuntimeStats(source([entry('n8n')]), run, () => NOW).all();
+    expect(res.degraded).toBeUndefined();
+    expect(res.apps[0].containers.find((c) => c.service === 'web')!.cpuPercent).toBe(1.8);
+  });
+
   it('counts only the images of installed apps, not other compose stacks (#724 review)', async () => {
     const rows = [...ROWS.slice(0, 3), { ...inspectRow('eee555eee555eee5', 'other-stack', 'cache'), Image: 'sha256:img-foreign' }];
     const d = fakeDocker(rows, STATS);
