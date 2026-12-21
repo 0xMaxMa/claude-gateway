@@ -107,3 +107,59 @@ describe('HTTP credential headers and structured values (#717)', () => {
     expect(JSON.stringify(out)).not.toContain('hunter2');
   });
 });
+
+describe('PR #724 review fixes: credential headers in JSON and text, camelCase field names', () => {
+  // Real-looking samples: base64 "alice:s3cr3t-pa55", a JWT-ish bearer, a session cookie.
+  const BASIC = 'YWxpY2U6czNjcjN0LXBhNTU=';
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl';
+  const SESSION = 'gp_session=s%3AQ0hBTkdFTUU.x7Hk2; Path=/; HttpOnly; Secure';
+
+  it('masks Authorization of any scheme and Cookie/Set-Cookie in plain-text lines', () => {
+    const lines = [
+      `> Authorization: Basic ${BASIC}`,
+      `authorization: Bearer ${JWT}`,
+      'Authorization: Token tok_live_51HxQ2',
+      'Authorization: Digest username="bob", realm="x", response="6629fae49393a05397450978507c4ef1"',
+      'Proxy-Authorization: Basic Ym9iOmh1bnRlcjI=',
+      `Cookie: ${SESSION}`,
+      `Set-Cookie: ${SESSION}`,
+    ];
+    for (const line of lines) {
+      const out = redactLine(line);
+      for (const secret of [BASIC, JWT, 'tok_live_51HxQ2', '6629fae4', 'Ym9iOmh1bnRlcjI', 'Q0hBTkdFTUU', 'x7Hk2']) expect(out).not.toContain(secret);
+      expect(out).toContain('«redacted»');
+    }
+    expect(redactLine(`Authorization: Basic ${BASIC}`)).toBe('Authorization: «redacted»');
+  });
+
+  it('masks the whole quoted value in raw JSON lines, keeping the surrounding fields', () => {
+    const raw = JSON.stringify({ level: 'info', req: { headers: { authorization: `Basic ${BASIC}`, cookie: SESSION, 'set-cookie': SESSION, host: 'pod.example' } } });
+    const out = redactLine(raw);
+    for (const secret of [BASIC, 'Q0hBTkdFTUU', 'x7Hk2', 'HttpOnly']) expect(out).not.toContain(secret);
+    expect(JSON.parse(out)).toEqual({ level: 'info', req: { headers: { authorization: '«redacted»', cookie: '«redacted»', 'set-cookie': '«redacted»', host: 'pod.example' } } });
+  });
+
+  it('masks headers inside an escaped JSON string (a JSON log of a JSON payload)', () => {
+    const inner = JSON.stringify({ Authorization: `Bearer ${JWT}`, ok: 1 });
+    const out = redactLine(JSON.stringify({ message: 'upstream', body: inner }));
+    expect(out).not.toContain(JWT);
+    expect(JSON.parse(JSON.parse(out).body)).toEqual({ Authorization: '«redacted»', ok: 1 });
+  });
+
+  it('handles escaped quotes inside a quoted value', () => {
+    const raw = JSON.stringify({ authorization: 'Digest username="bob", response="6629fae49393a05397450978507c4ef1"', next: 'kept' });
+    const out = redactLine(raw);
+    expect(out).not.toContain('6629fae4');
+    expect(JSON.parse(out)).toEqual({ authorization: '«redacted»', next: 'kept' });
+  });
+
+  it('matches credential field names across camelCase, snake_case, kebab-case and upper case', () => {
+    for (const key of ['privateKey', 'private_key', 'private-key', 'PRIVATE_KEY', 'secretKey', 'SecretKey', 'webhookUrl', 'webhook_url', 'Webhook-URL', 'webhookURL', 'clientSecret', 'accessToken', 'dbPassword', 'apiKey', 'API_KEY', 'x-api-key', 'OPENAI_KEY', 'SERVICE_URL', 'sentryDsn']) {
+      expect([key, isSecretKeyName(key)]).toEqual([key, true]);
+    }
+    for (const key of ['threadKey', 'sessionKey', 'mapKey', 'baseUrl', 'publicUrl', 'key', 'url', 'tokens', 'inputTokens', 'tokenCount', 'passthrough', 'message']) {
+      expect([key, isSecretKeyName(key)]).toEqual([key, false]);
+    }
+    expect(redactValue({ privateKey: '-----BEGIN', webhookUrl: 'https://hooks.example/T0/B0/xyz', threadKey: 'telegram:1' })).toEqual({ privateKey: '«redacted»', webhookUrl: '«redacted»', threadKey: 'telegram:1' });
+  });
+});
