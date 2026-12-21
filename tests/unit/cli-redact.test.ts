@@ -157,9 +157,52 @@ describe('PR #724 review fixes: credential headers in JSON and text, camelCase f
     for (const key of ['privateKey', 'private_key', 'private-key', 'PRIVATE_KEY', 'secretKey', 'SecretKey', 'webhookUrl', 'webhook_url', 'Webhook-URL', 'webhookURL', 'clientSecret', 'accessToken', 'dbPassword', 'apiKey', 'API_KEY', 'x-api-key', 'OPENAI_KEY', 'SERVICE_URL', 'sentryDsn']) {
       expect([key, isSecretKeyName(key)]).toEqual([key, true]);
     }
-    for (const key of ['threadKey', 'sessionKey', 'mapKey', 'baseUrl', 'publicUrl', 'key', 'url', 'tokens', 'inputTokens', 'tokenCount', 'passthrough', 'message']) {
+    for (const key of ['threadKey', 'sessionKey', 'mapKey', 'baseUrl', 'publicUrl', 'key', 'url', 'tokens', 'inputTokens', 'passthrough', 'message']) {
       expect([key, isSecretKeyName(key)]).toEqual([key, false]);
     }
     expect(redactValue({ privateKey: '-----BEGIN', webhookUrl: 'https://hooks.example/T0/B0/xyz', threadKey: 'telegram:1' })).toEqual({ privateKey: '«redacted»', webhookUrl: '«redacted»', threadKey: 'telegram:1' });
+  });
+});
+
+describe('PR #724 final fixes: lower-case and snake field names (R2), escaped quotes (R3)', () => {
+  // The pre-#724 field-name rule. Everything it redacted must still be redacted.
+  const LEGACY = /(?:^|[_-])(?:api[_-]?key|token|secret|password|passwd|pass|cookie|authorization|credentials?)$|(?:apikey|token|secret|password|passwd|cookie)$|_(?:url|key)$/i;
+  const NAMES = [
+    'accesstoken', 'authtoken', 'refreshtoken', 'dbpassword', 'apikey', 'clientsecret', 'sessioncookie', 'passwd', 'pass',
+    'slack_url', 'stripe_key', 'db_password', 'database_url', 'thread_key', 'base_url', 'user_pass', 'aws-credentials',
+    'my-authorization', 'x_api_key', 'X-Api-Key', 'access_token', 'Secret', 'TOKEN', 'MyPassword', 'appSecret', 'api-key',
+    'threadKey', 'baseUrl', 'tokens', 'inputTokens', 'message', 'passthrough', 'key', 'url', 'agentId',
+  ];
+
+  it('redacts lower-case one-word and snake_case credential names', () => {
+    for (const key of ['accesstoken', 'authtoken', 'dbpassword', 'apikey', 'clientsecret', 'slack_url', 'stripe_key', 'db_password', 'stripekey', 'slackurl', 'webhookurl', 'apikeyid', 'tokenCount', 'db_pass', 'secretValue', 'sessioncookie', 'password_hash']) {
+      expect([key, isSecretKeyName(key)]).toEqual([key, true]);
+    }
+    expect(redactValue({ accesstoken: 'a1', dbpassword: 'p1', slack_url: 'https://hooks.slack.com/services/T/B/x', stripe_key: 'rk_live_x', tokens: 12 }))
+      .toEqual({ accesstoken: '«redacted»', dbpassword: '«redacted»', slack_url: '«redacted»', stripe_key: '«redacted»', tokens: 12 });
+  });
+
+  it('never redacts less than the pre-#724 name rule', () => {
+    for (const key of NAMES) if (LEGACY.test(key)) expect([key, isSecretKeyName(key)]).toEqual([key, true]);
+  });
+
+  it('masks the whole value when it contains escaped quotes', () => {
+    // "…" with \" inside, in a header and in assignments.
+    expect(redactLine('{"authorization":"Basic a\\"b-SECRET1","next":"kept"}')).toBe('{"authorization":"«redacted»","next":"kept"}');
+    expect(redactLine('password="ab\\"cd-SECRET2" next=1')).not.toContain('SECRET2');
+    expect(redactLine('{"token":"x\\"SECRET3"}')).not.toContain('SECRET3');
+    expect(redactLine('DB_PASSWORD="a\\"SECRET4"')).not.toContain('SECRET4');
+    expect(redactLine('run --password "a\\"SECRET5" --verbose')).toBe('run --password «redacted» --verbose');
+    // '…' with \' inside.
+    expect(redactLine("cookie: 'sid\\'SECRET6'; next")).toBe("cookie: '«redacted»'; next");
+    // A JSON string inside a JSON string: the inner value holds an escaped quote and a backslash.
+    const inner = JSON.stringify({ Authorization: 'Digest response="SECRET7", x="a\\\\" SECRET8', ok: 1 });
+    const out = redactLine(JSON.stringify({ body: inner }));
+    expect(out).not.toContain('SECRET7');
+    expect(out).not.toContain('SECRET8');
+    expect(JSON.parse(JSON.parse(out).body)).toEqual({ Authorization: '«redacted»', ok: 1 });
+    // An inner value ending in a literal backslash still closes at the real quote.
+    const trailing = JSON.stringify({ body: JSON.stringify({ cookie: 'sid\\', ok: 2 }) });
+    expect(JSON.parse(JSON.parse(redactLine(trailing)).body)).toEqual({ cookie: '«redacted»', ok: 2 });
   });
 });

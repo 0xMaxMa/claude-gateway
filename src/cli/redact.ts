@@ -11,13 +11,13 @@ const RULES: Array<[RegExp, string]> = [
   // URI userinfo is a credential even when its variable name is generic.
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1«redacted»@'],
   // CLI options can pass the value as the next argument or after '='.
-  [/(^|\s)((?:--|—)(?:password|token|secret|api-key))(=|\s+)(?:"[^"]*"|'[^']*'|(?!(?:--|—)(?:password|token|secret|api-key)(?:\s|=|$))[^\s"']+)/gi, '$1$2$3«redacted»'],
+  [/(^|\s)((?:--|—)(?:password|token|secret|api-key))(=|\s+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?!(?:--|—)(?:password|token|secret|api-key)(?:\s|=|$))[^\s"']+)/gi, '$1$2$3«redacted»'],
   // Environment-style assignments, including DATABASE_URL and SECRET_TOKEN.
-  [/\b([A-Za-z_][A-Za-z0-9_]*(?:_URL|_TOKEN|_SECRET|PASSWORD|_PASS|_PASSWD|_API_KEY|_KEY))(["']?\s*[:=]\s*["']?)([^\s"',}]+)/gi, '$1$2«redacted»'],
+  [/\b([A-Za-z_][A-Za-z0-9_]*(?:_URL|_TOKEN|_SECRET|PASSWORD|_PASS|_PASSWD|_API_KEY|_KEY))(["']?\s*[:=]\s*["']?)((?:\\.|[^\s"',}\\])+)/gi, '$1$2«redacted»'],
   // Authorization: Bearer <token>  /  "Bearer xxxxx"
   [/\bBearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer «redacted»'],
   // key/token/secret/password : "value"  or  = value  (json/env/prose)
-  [/\b(api[_-]?key|apikey|token|secret|password|passwd|authorization)\b(["']?\s*[:=]\s*["']?)([^\s"',}]+)/gi, '$1$2«redacted»'],
+  [/\b(api[_-]?key|apikey|token|secret|password|passwd|authorization)\b(["']?\s*[:=]\s*["']?)((?:\\.|[^\s"',}\\])+)/gi, '$1$2«redacted»'],
   // OpenAI/Anthropic-style keys
   [/\b(sk|pk|ak)-[A-Za-z0-9]{8,}/g, '«redacted-key»'],
   // Long opaque tokens (>=32 chars of key-ish alphabet) not already handled
@@ -38,16 +38,38 @@ export function redactUntrustedItem(item: string): string {
  */
 const CREDENTIAL_HEADER = /\b(proxy-authorization|authorization|set-cookie|cookie)(\\?["'])?(\s*[:=]\s*)/gi;
 
-/** End of a value that opened with `quote`: the matching unescaped quote, or the end of the line. */
+/**
+ * End of a value that opened with `quote`: the matching unescaped quote, or the end of the line.
+ * Escapes are parsed, so an escaped quote inside the value never ends it early:
+ * - `"…"` and `'…'`: a backslash escapes the next character (`"a\"b"`, `'a\'b'`).
+ * - `\"…\"` (a JSON string inside a JSON string): each outer escape pair decodes to one inner
+ *   character, and the inner value ends at a `\"` that is not itself escaped at the inner level,
+ *   so `\\\"` (an inner escaped quote) stays inside and `\\\\\"` (an inner backslash, then the
+ *   closing quote) ends it.
+ */
 function quotedValueEnd(line: string, from: number, quote: string): number {
+  if (quote === '\\"') {
+    let innerEscape = false;
+    for (let j = from; j < line.length; j++) {
+      const ch = line[j];
+      if (ch === '\n' || ch === '\r') return j;
+      if (ch !== '\\') {
+        innerEscape = false;
+        continue;
+      }
+      const next = line[j + 1];
+      if (next === undefined) return line.length;
+      if (next === '"' && !innerEscape) return j;
+      // `\\` decodes to an inner backslash, which escapes the next inner character.
+      innerEscape = next === '\\' ? !innerEscape : false;
+      j++;
+    }
+    return line.length;
+  }
   for (let j = from; j < line.length; j++) {
     const ch = line[j];
     if (ch === '\n' || ch === '\r') return j;
-    if (quote === '\\"') {
-      if (line.startsWith('\\"', j)) return j;
-      continue;
-    }
-    if (ch === '\\' && quote === '"') {
+    if (ch === '\\') {
       j++;
       continue;
     }
@@ -94,20 +116,41 @@ export function redactLines(lines: string[]): string[] {
   return lines.map(redactLine);
 }
 
-/** Last words of a field name that always name a credential, in any case style. */
-const SECRET_LAST_WORDS = new Set([
-  'token', 'secret', 'password', 'passwd', 'pass', 'passphrase', 'cookie', 'authorization',
+/** Words that name a credential wherever they appear in a field name, in any case style. */
+const SECRET_WORDS = new Set([
+  'token', 'secret', 'password', 'passwd', 'passphrase', 'cookie', 'authorization',
   'credential', 'credentials', 'apikey', 'dsn',
 ]);
+/** Words that name a credential only as the last word (`db_pass`, but not `passthrough` or `passCount`). */
+const SECRET_LAST_WORDS = new Set(['pass']);
 /**
- * `…Key` / `…Url` names a credential only after one of these words (`privateKey`, `secret_key`,
+ * Substrings of the normalised name (lower case, separators removed) that always name a credential,
+ * so one-token lower-case names (`dbpassword`, `clientsecret`, `apikeyid`) are caught too.
+ */
+const SECRET_SUBSTRINGS = ['secret', 'password', 'passwd', 'passphrase', 'apikey', 'credential', 'privatekey', 'webhook'];
+/** Endings of the normalised name that name a credential (`accesstoken`, `authtoken`, `sessioncookie`). */
+const SECRET_SUFFIXES = ['token', 'cookie', 'authorization', 'dsn'];
+/**
+ * `…Key` / `…Url` names a credential after one of these words (`privateKey`, `secret_key`,
  * `webhook-url`). Routing and display names such as `threadKey`, `sessionKey` or `baseUrl` stay
- * readable in the log viewer.
+ * readable in the log viewer when their words can be told apart (camelCase, kebab-case, spaces).
  */
 const QUALIFIED_SECRETS: Readonly<Record<string, ReadonlySet<string>>> = {
-  key: new Set(['api', 'private', 'secret', 'access', 'signing', 'encryption', 'aes', 'hmac', 'admin', 'recovery', 'master', 'client', 'auth', 'ssh', 'managed', 'license']),
-  url: new Set(['webhook', 'database', 'db', 'redis', 'mongo', 'mongodb', 'postgres', 'connection']),
+  key: new Set(['api', 'private', 'secret', 'access', 'signing', 'encryption', 'aes', 'hmac', 'admin', 'recovery', 'master', 'client', 'auth', 'ssh', 'managed', 'license', 'stripe', 'openai', 'anthropic', 'service']),
+  url: new Set(['webhook', 'hook', 'slack', 'discord', 'database', 'db', 'redis', 'mongo', 'mongodb', 'postgres', 'postgresql', 'mysql', 'amqp', 'connection', 'dsn']),
 };
+/**
+ * The pre-#724 name rule, kept as a floor so nothing it redacted is shown now: a name ending in
+ * `apikey`/`token`/`secret`/`password`/`passwd`/`cookie`; a name that is, or ends in `_`/`-` plus,
+ * `api_key`/`pass`/`authorization`/`credential(s)`; or a name ending in `_url`/`_key`.
+ */
+const LEGACY_SUFFIXES = ['apikey', 'token', 'secret', 'password', 'passwd', 'cookie', '_url', '_key'];
+const LEGACY_SEPARATED_WORDS = ['api_key', 'api-key', 'pass', 'authorization', 'credential', 'credentials'];
+
+function legacySecretKeyName(lower: string): boolean {
+  if (LEGACY_SUFFIXES.some((s) => lower.endsWith(s))) return true;
+  return LEGACY_SEPARATED_WORDS.some((w) => lower === w || lower.endsWith(`_${w}`) || lower.endsWith(`-${w}`));
+}
 
 /**
  * Split a field name into lower-case words across camelCase, PascalCase, snake_case,
@@ -124,21 +167,35 @@ export function fieldNameWords(key: string): string[] {
 
 /**
  * True when a structured field name holds a credential (`token`, `apiKey`, `x-api-key`,
- * `CLIENT_SECRET`, `privateKey`, `webhookUrl`, `cookie`, `authorization`…), whatever its case
- * style. Used to drop a whole value from a JSON log record rather than trusting the line rules
- * to spot it inside an object. This matches field names, never free text.
+ * `CLIENT_SECRET`, `privateKey`, `webhookUrl`, `accesstoken`, `db_password`, `slack_url`…),
+ * whatever its case style. Used to drop a whole value from a JSON log record rather than
+ * trusting the line rules to spot it inside an object. This matches field names, never free
+ * text. When in doubt it redacts: a hidden value costs less than a leaked one.
  */
 export function isSecretKeyName(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (legacySecretKeyName(lower)) return true;
   const words = fieldNameWords(key);
   if (words.length === 0) return false;
+  const flat = words.join('');
+  if (SECRET_SUBSTRINGS.some((s) => flat.includes(s))) return true;
+  if (SECRET_SUFFIXES.some((s) => flat.endsWith(s))) return true;
   const last = words[words.length - 1];
-  const prev = words.length >= 2 ? words[words.length - 2] : undefined;
   if (SECRET_LAST_WORDS.has(last)) return true;
-  if (prev !== undefined && SECRET_LAST_WORDS.has(prev + last)) return true;
-  const qualifiers = QUALIFIED_SECRETS[last];
-  if (!qualifiers || prev === undefined) return false;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (SECRET_WORDS.has(word)) return true;
+    const prev = i > 0 ? words[i - 1] : undefined;
+    if (prev === undefined) continue;
+    if (SECRET_WORDS.has(prev + word)) return true;
+    if (QUALIFIED_SECRETS[word]?.has(prev)) return true;
+  }
+  if (last !== 'key' && last !== 'url') {
+    // One lower-case token cannot be split into words: `stripekey`, `slackurl` end in key/url.
+    return words.length === 1 && flat.length > 3 && (flat.endsWith('key') || flat.endsWith('url')) && /^[a-z0-9]+$/.test(key);
+  }
   // An upper-case environment name (`OPENAI_KEY`, `SERVICE_URL`) is a secret by convention.
-  return qualifiers.has(prev) || !/[a-z]/.test(key);
+  return words.length >= 2 && !/[a-z]/.test(key);
 }
 
 /** Depth past which nested values are flattened to a redacted JSON string. */
