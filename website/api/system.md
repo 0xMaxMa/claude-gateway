@@ -171,7 +171,8 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
     "knowledge": ["memory", "shared_kb"],
     "apps": ["stats", "logs"],
     "system": ["info"],
-    "logs": ["gateway", "agent"]
+    "logs": ["gateway", "agent"],
+    "usage": ["agent"]
   },
   "filesRoot": "/home/user/projects"
 }
@@ -192,6 +193,7 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `capabilities.apps` | `string[]` | Read routes of the [Apps API](/api/apps) beyond the app list. Absent when the gateway serves no apps API. |
 | `capabilities.system` | `string[]` | `info` when [`GET /api/v1/system`](#get-apiv1system) is usable by this key (admin keys only). |
 | `capabilities.logs` | `string[]` | Sources of [`GET /api/v1/logs`](#get-apiv1logs) this key may read (admin keys only). |
+| `capabilities.usage` | `string[]` | `agent` when the [token usage routes](#get-apiv1agentsagentidusage) are served. Every key gets it; the routes only answer for agents the key may access. |
 | `filesRoot` | `string` | Top level. The absolute files root, the same value [`GET /files`](/api/files#get-files) reports as `root`: its real path, or the configured path while the folder does not exist yet. Present only when the files API is usable, so a client can turn a session `cwd` into a folder under the root without listing it. Absent on gateways that predate it. |
 | `filesUnavailable` | `"disabled"` | Top level. Present only when `files`, `git`, `sessions` and `processes` are empty because `gateway.files.enabled` is `false` or the root failed a safety check. Absent when the files API is usable. Treat any other value as "not available". |
 
@@ -208,6 +210,7 @@ curl -H "Authorization: Bearer $KEY" http://localhost:10850/api/v1/capabilities 
 | `apps` | `string[]` of routes | Currently `["stats", "logs"]`. `stats`: [`GET /apps/stats`](/api/apps#get-apiv1appsstats) and `GET /apps/:name/stats` (any key) report per-container stats, health and uptime. `logs`: [`GET /apps/:name/logs`](/api/apps#get-apiv1appsnamelogs) tails a container log (admin keys only; other keys do not get this value). The key is absent when the gateway runs without the apps API (no apps registry). Later releases may append values. |
 | `system` | `string[]` of routes | Currently `["info"]`: [`GET /api/v1/system`](#get-apiv1system) reports the host OS, boot uptime and the gateway runtime. Admin keys only; every other key receives an empty array. |
 | `logs` | `string[]` of sources | Currently `["gateway", "agent"]`: the `source` values [`GET /api/v1/logs`](#get-apiv1logs) accepts. Admin keys only; every other key, and a gateway without a log directory, receives an empty array. |
+| `usage` | `string[]` of routes | Currently `["agent"]`: [`GET /api/v1/agents/:agentId/usage`](#get-apiv1agentsagentidusage) and `GET /api/v1/usage`. |
 
 Channel identifiers are the gateway's canonical channel names — the same strings a
 session reports as its `channel` — drawn from `CHAT_CHANNELS` in
@@ -377,3 +380,62 @@ Advertised as `capabilities.logs: ["gateway", "agent"]`.
 | `200` | — | Also for an agent that has not logged anything yet (`entries: []`). |
 | `400` | `invalid_source`, `invalid_tail`, `invalid_cursor`, `invalid_since`, `invalid_level`, `invalid_q` | Bad query. |
 | `404` | `source_not_found` | `agent:<id>` names no configured agent. |
+
+## GET /api/v1/agents/:agentId/usage {#get-apiv1agentsagentidusage}
+
+Token usage of one agent over a range, from its token ledger (the same data as the
+dashboard's token charts). Built for the GetPod `/control` page.
+
+**Auth:** any key that may access the agent (`401` without a key, `403` for a key
+scoped to other agents, `404` for an unknown agent). Advertised as
+`capabilities.usage: ["agent"]`.
+
+| Query | Default | Meaning |
+|-------|---------|---------|
+| `range` | `7d` | `24h`, `7d`, `30d` or `90d`. Like the dashboard, ranges are calendar days that start at 00:00 in `gateway.timezone` (UTC by default) and include today, so `24h` means "today so far". |
+| `bucket` | `hour` for `24h`, else `day` | `hour` (only with `24h`) or `day`. Day buckets follow the timezone, including 23- and 25-hour DST days. |
+
+```json
+{
+  "agentId": "jackdory",
+  "range": "7d",
+  "bucket": "day",
+  "from": "2026-12-09T00:00:00.000Z",
+  "to": "2026-12-15T09:00:00.000Z",
+  "totals": { "turns": 412, "sessions": 9, "inputTokens": 1200000, "outputTokens": 230000, "cacheReadTokens": 9800000, "cacheCreationTokens": 410000, "totalTokens": 11640000 },
+  "byModel": [{ "model": "claude-opus-5-5", "turns": 380, "totalTokens": 11000000 }],
+  "byRole": [{ "role": "agent", "turns": 300, "totalTokens": 9000000 }, { "role": "worker", "turns": 112, "totalTokens": 2640000 }],
+  "series": [{ "t": "2026-12-14T00:00:00.000Z", "turns": 61, "totalTokens": 1650000 }],
+  "cost": null,
+  "source": "token_ledger"
+}
+```
+
+- `turns` counts measured model turns; a turn whose usage was never recorded still counts as a turn but adds no tokens. `sessions` is the number of sessions with a turn in the range. `byModel` uses `unknown` when a turn recorded no model.
+- `series` has one point per bucket from `from` to now (at most 90), zeros included. `t` is the bucket start.
+- **`cost` is always `null`.** The gateway records token volume, not money. GetPod billing is the source of truth for spend.
+- `source: "none"` with `totals: null` means the agent has no token ledger (orchestration has never run for it): unknown, not zero. A ledger with no turns in the range reports real zeros.
+- Aggregated in the dashboard reader worker, never on the request thread, and cached for one minute per agent and range. History older than the ledger keeps is gone.
+- `400 invalid_range` / `invalid_bucket` for bad query values; `503 usage_unavailable` when the reader is busy or failed.
+
+### GET /api/v1/usage {#get-apiv1usage}
+
+Totals and current activity for every agent the key may access, for an agents table.
+Same auth rule per agent; agents the key cannot access are left out. `range` as above
+(default `24h`).
+
+```json
+{
+  "range": "24h",
+  "from": "2026-12-15T00:00:00.000Z",
+  "to": "2026-12-15T09:00:00.000Z",
+  "agents": [
+    { "agentId": "jackdory", "activity": "busy", "totals": { "turns": 61, "sessions": 3, "inputTokens": 1000, "outputTokens": 900, "cacheReadTokens": 1600000, "cacheCreationTokens": 40000, "totalTokens": 1641900 }, "source": "token_ledger" }
+  ],
+  "cost": null
+}
+```
+
+`activity` is `busy` while one of the agent's sessions is processing a turn and
+`idle` otherwise (including when no session is alive). It is a live reading, not
+part of the cached totals.

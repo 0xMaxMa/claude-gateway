@@ -49,6 +49,7 @@ import { createMetaRouter } from './meta-router';
 import { createCapabilitiesRouter } from './capabilities';
 import { createSystemRouter } from './system-router';
 import { createLogsRouter, GatewayLogReader } from './logs-router';
+import { createUsageRouter, UsageAgent } from './usage-router';
 import { GATEWAY_VERSION } from './gateway-version';
 import { createWorkspaceRouter } from './workspace-router';
 import { createKnowledgeRouter } from './knowledge-router';
@@ -864,6 +865,13 @@ export class GatewayRouter {
       if (logDir) {
         this.app.use('/api', createLogsRouter(this.gatewayConfig.gateway.api.keys, new GatewayLogReader(logDir), () => [...this.agents.keys()]));
       }
+      // GET /api/v1/agents/:agentId/usage and /api/v1/usage — token usage per agent (GetPod /control).
+      this.app.use('/api', createUsageRouter({
+        apiKeys: this.gatewayConfig.gateway.api.keys,
+        agents: () => this.agents as unknown as Map<string, UsageAgent>,
+        reader: this.dashboardReader,
+        timezone: () => this.gatewayConfig?.gateway?.timezone || 'UTC',
+      }));
     }
 
     // Mount apps router (admin routes for installing/managing apps)

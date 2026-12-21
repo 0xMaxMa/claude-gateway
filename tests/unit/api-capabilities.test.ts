@@ -23,6 +23,7 @@ import {
   SESSIONS_CAPABILITIES,
   APPS_CAPABILITIES,
   LOGS_CAPABILITIES,
+  USAGE_CAPABILITIES,
   SYSTEM_CAPABILITIES,
 } from '../../src/api/capabilities';
 import { GATEWAY_VERSION } from '../../src/api/gateway-version';
@@ -63,6 +64,7 @@ describe('GET /api/v1/capabilities', () => {
         knowledge: ['memory', 'shared_kb'],
         system: expect.any(Array),
         logs: expect.any(Array),
+        usage: expect.any(Array),
       },
     });
     expect(res.body.version.length).toBeGreaterThan(0);
@@ -191,7 +193,7 @@ describe('GET /api/v1/capabilities', () => {
     expect(new Set(CROSS_CHANNEL_MESSAGE_CHANNELS).size).toBe(CROSS_CHANNEL_MESSAGE_CHANNELS.length);
   });
 
-  it.each([['files', FILES_CAPABILITIES], ['git', GIT_CAPABILITIES], ['sessions', SESSIONS_CAPABILITIES], ['apps', APPS_CAPABILITIES], ['system', SYSTEM_CAPABILITIES], ['logs', LOGS_CAPABILITIES]] as const)(
+  it.each([['files', FILES_CAPABILITIES], ['git', GIT_CAPABILITIES], ['sessions', SESSIONS_CAPABILITIES], ['apps', APPS_CAPABILITIES], ['system', SYSTEM_CAPABILITIES], ['logs', LOGS_CAPABILITIES], ['usage', USAGE_CAPABILITIES]] as const)(
     'system.md shows the %s array the gateway serves, in the example and the reference table',
     (key, tokens) => {
       const full = fs.readFileSync(path.join(__dirname, '../../website/api/system.md'), 'utf8');
@@ -229,6 +231,13 @@ describe('GET /api/v1/capabilities', () => {
       }
       const unmounted = await request(appWith({ apps: true })).get('/api/v1/capabilities').set(AUTH);
       expect(unmounted.body.capabilities.logs).toEqual([]);
+    });
+
+    it('advertises agent usage to every key, since the routes scope to the agents a key may access', async () => {
+      for (const key of ['sk-pod-write', 'sk-pod-read', 'sk-agent']) {
+        const res = await request(appWith({})).get('/api/v1/capabilities').set(as(key));
+        expect(res.body.capabilities.usage).toEqual(['agent']);
+      }
     });
 
     it('advertises system info to an admin key and an empty array to every other key', async () => {
