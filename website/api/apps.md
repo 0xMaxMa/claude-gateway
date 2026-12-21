@@ -372,7 +372,8 @@ older gateways do not have the key and answer this path with the app lookup's `4
 | `health` | `healthy`, `unhealthy`, `starting`, or `none` when the container has **no healthcheck** (never reported as healthy). |
 | `startedAt`, `uptimeSec` | Only for a running container; `null` otherwise. |
 | `cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `netRxBytes`, `netTxBytes` | From `docker stats --no-stream`. `null` (never `0`) for a stopped container and for every container of an app that is `building` or restoring; no `docker stats` call is made for those. `memoryLimitBytes` is the host memory when the container has no limit. |
-| `images` | Count and total size of the images the app containers use (cached 60 s). Absent if docker could not report it. |
+| `images` | Count and total size of the images the installed apps' containers use (cached 60 s). Other compose stacks on the host are not counted. Absent if docker could not report it and there is no earlier summary. |
+| `degraded` | Present only when part of the sample failed while `docker ps`/`docker inspect` answered: `"stats"` (`docker stats` failed or timed out — state, health and uptime are real, CPU/memory/network are `null`) and/or `"images"` (`images` is the last good summary, or absent). |
 
 Unknown is always `null` (or `none` for health), never `0`.
 

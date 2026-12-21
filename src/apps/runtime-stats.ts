@@ -10,11 +10,15 @@ import { DockerRun, defaultDockerRun } from './docker-run';
  *   1. `docker ps -aq --filter label=com.docker.compose.project` (container ids)
  *   2. `docker inspect <ids…>`       (labels, state, health, StartedAt, restarts)
  *   3. `docker stats --no-stream <running ids…>`  (CPU, memory, network)
- *   4. `docker image inspect <image ids…>`  (image count/size; every 60 s only)
+ *   4. `docker image inspect <image ids…>`  (image count/size of installed apps; every 60 s only)
  * Each call has a timeout and a byte cap. A refresh is shared by concurrent
  * callers (single-flight) and cached for {@link STATS_TTL_MS}, so the web's
  * 15 s poll never fans out into a docker storm, and `GET /v1/apps` is never
  * touched.
+ *
+ * Only `docker ps` and `docker inspect` are required: when `docker stats` or
+ * `docker image inspect` fails, the sample keeps what the other calls returned
+ * and names the failed call in `degraded`.
  *
  * Unknown is `null`, never 0: a stopped, building or restoring app reports null
  * stats (and no `docker stats` call is made for it), and a container without a
@@ -52,6 +56,12 @@ export interface AppsStatsResponse {
   engine: 'ok' | 'unreachable';
   apps: AppStatsEntry[];
   images?: { count: number; sizeBytes: number };
+  /**
+   * Docker calls that failed in this sample while the others succeeded. `stats`: the
+   * live CPU/memory/network fields are null for every container; `images`: the image
+   * summary is the last good one, or absent. Absent when nothing degraded.
+   */
+  degraded?: Array<'stats' | 'images'>;
 }
 
 export interface AppStatsSource {
@@ -244,14 +254,23 @@ export class AppRuntimeStats {
       return !!app && c.running && app.status !== 'building' && !this.source.isRestoring(app.name);
     };
     const runningIds = containers.filter(measurable).map((c) => c.id);
+    const degraded: Array<'stats' | 'images'> = [];
     let live = new Map<string, LiveStats>();
     if (runningIds.length > 0) {
-      const stats = await this.run(['stats', '--no-stream', '--no-trunc', '--format', '{{json .}}', ...runningIds], { timeoutMs: DOCKER_TIMEOUT_MS });
-      // A container that stopped mid-call fails only its own row; keep the others.
-      live = parseDockerStats(stats.stdout);
+      try {
+        const stats = await this.run(['stats', '--no-stream', '--no-trunc', '--format', '{{json .}}', ...runningIds], { timeoutMs: DOCKER_TIMEOUT_MS });
+        // A container that stopped mid-call fails only its own row; keep the others.
+        live = parseDockerStats(stats.stdout);
+      } catch {
+        // `docker stats` is the slowest call; when it times out, ps and inspect still
+        // answered, so state, health and uptime stay real and only the live fields are null.
+        degraded.push('stats');
+      }
     }
 
-    const images = await this.imageSummary(containers, at);
+    // Images of installed apps only: other compose stacks on the host are not apps.
+    const { summary: images, failed: imagesFailed } = await this.imageSummary(containers.filter((c) => byApp.has(c.project)), at);
+    if (imagesFailed) degraded.push('images');
     return {
       sampledAt: new Date(at).toISOString(),
       stale: false,
@@ -277,15 +296,19 @@ export class AppRuntimeStats {
           }),
       })),
       ...(images ? { images } : {}),
+      ...(degraded.length > 0 ? { degraded } : {}),
     };
   }
 
-  /** Count and total size of the images the app containers use; cached for {@link IMAGES_TTL_MS}. Never throws. */
-  private async imageSummary(containers: InspectedContainer[], at: number): Promise<{ count: number; sizeBytes: number } | undefined> {
+  /**
+   * Count and total size of the images the given (installed-app) containers use; cached for
+   * {@link IMAGES_TTL_MS}. Never throws: a failed call returns the last good summary and `failed`.
+   */
+  private async imageSummary(containers: InspectedContainer[], at: number): Promise<{ summary?: { count: number; sizeBytes: number }; failed: boolean }> {
     const imageIds = [...new Set(containers.map((c) => c.imageId).filter((id): id is string => !!id))].sort();
     const key = imageIds.join(',');
-    if (this.images && this.images.key === key && at - this.images.at < IMAGES_TTL_MS) return this.images.value;
-    if (imageIds.length === 0) return { count: 0, sizeBytes: 0 };
+    if (this.images && this.images.key === key && at - this.images.at < IMAGES_TTL_MS) return { summary: this.images.value, failed: false };
+    if (imageIds.length === 0) return { summary: { count: 0, sizeBytes: 0 }, failed: false };
     try {
       const res = await this.run(['image', 'inspect', '--format', '{{.Id}} {{.Size}}', ...imageIds], { timeoutMs: DOCKER_TIMEOUT_MS, maxBytes: 1024 * 1024 });
       let count = 0;
@@ -299,9 +322,9 @@ export class AppRuntimeStats {
       }
       const value = { count, sizeBytes };
       this.images = { at, key, value };
-      return value;
+      return { summary: value, failed: false };
     } catch {
-      return this.images?.value;
+      return { summary: this.images?.value, failed: true };
     }
   }
 }

@@ -28,7 +28,7 @@ function inspectRow(id: string, project: string, service: string, opts: { runnin
 const ok = (stdout: string): DockerRunResult => ({ stdout, stderr: '', status: 0, truncated: false });
 
 interface FakeDocker { run: DockerRun; calls: string[][] }
-function fakeDocker(rows: ReturnType<typeof inspectRow>[], statsLines: object[], opts: { failPs?: boolean; hangPs?: boolean } = {}): FakeDocker {
+function fakeDocker(rows: ReturnType<typeof inspectRow>[], statsLines: object[], opts: { failPs?: boolean; hangPs?: boolean; hangStats?: boolean; hangImages?: boolean } = {}): FakeDocker {
   const calls: string[][] = [];
   const run: DockerRun = async (args) => {
     calls.push(args);
@@ -38,6 +38,8 @@ function fakeDocker(rows: ReturnType<typeof inspectRow>[], statsLines: object[],
       return ok(rows.map((r) => r.Id).join('\n') + '\n');
     }
     if (args[0] === 'inspect') return ok(JSON.stringify(rows.filter((r) => args.includes(r.Id))));
+    if (args[0] === 'stats' && opts.hangStats) throw new Error('docker stats timed out after 5000ms');
+    if (args[0] === 'image' && opts.hangImages) throw new Error('docker image timed out after 5000ms');
     if (args[0] === 'stats') return ok(statsLines.map((l) => JSON.stringify(l)).join('\n'));
     if (args[0] === 'image') return ok('sha256:img-web 1000\nsha256:img-db 2500\n');
     throw new Error(`unexpected docker ${args.join(' ')}`);
@@ -153,6 +155,36 @@ describe('AppRuntimeStats', () => {
     const gone = await s.all();
     expect(gone.engine).toBe('unreachable');
     expect(gone.stale).toBe(false);
+  });
+
+  it('keeps ps/inspect results with null live stats when docker stats times out (#724 review)', async () => {
+    const d = fakeDocker(ROWS, STATS, { hangStats: true });
+    const res = await new AppRuntimeStats(source([entry('n8n'), entry('stopped-app', 'stopped')]), d.run, () => NOW).all();
+    expect(res.engine).toBe('ok');
+    expect(res.stale).toBe(false);
+    expect(res.degraded).toEqual(['stats']);
+    const web = res.apps[0].containers.find((c) => c.service === 'web')!;
+    expect(web).toMatchObject({ state: 'running', health: 'healthy', restartCount: 0, cpuPercent: null, memoryBytes: null, netRxBytes: null });
+    expect(web.uptimeSec).toBeGreaterThan(0);
+    expect(res.images).toEqual({ count: 2, sizeBytes: 3500 });
+  });
+
+  it('names a failed image summary in degraded and keeps everything else', async () => {
+    const res = await new AppRuntimeStats(source([entry('n8n')]), fakeDocker(ROWS, STATS, { hangImages: true }).run, () => NOW).all();
+    expect(res.engine).toBe('ok');
+    expect(res.degraded).toEqual(['images']);
+    expect(res.images).toBeUndefined();
+    expect(res.apps[0].containers.find((c) => c.service === 'web')!.cpuPercent).toBe(1.8);
+  });
+
+  it('counts only the images of installed apps, not other compose stacks (#724 review)', async () => {
+    const rows = [...ROWS.slice(0, 3), { ...inspectRow('eee555eee555eee5', 'other-stack', 'cache'), Image: 'sha256:img-foreign' }];
+    const d = fakeDocker(rows, STATS);
+    const res = await new AppRuntimeStats(source([entry('n8n'), entry('stopped-app', 'stopped')]), d.run, () => NOW).all();
+    const imageCall = d.calls.find((c) => c[0] === 'image')!;
+    expect(imageCall).not.toContain('sha256:img-foreign');
+    expect(imageCall.filter((a) => a.startsWith('sha256:')).sort()).toEqual(['sha256:img-db', 'sha256:img-web']);
+    expect(res.degraded).toBeUndefined();
   });
 
   it('makes no inspect or stats call when there are no compose containers', async () => {
