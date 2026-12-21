@@ -50,6 +50,7 @@ import { createCapabilitiesRouter } from './capabilities';
 import { createSystemRouter } from './system-router';
 import { createLogsRouter, GatewayLogReader } from './logs-router';
 import { createUsageRouter, UsageAgent } from './usage-router';
+import { createMemoryOverviewRouter, OverviewAgent } from './memory-overview-router';
 import { GATEWAY_VERSION } from './gateway-version';
 import { createWorkspaceRouter } from './workspace-router';
 import { createKnowledgeRouter } from './knowledge-router';
@@ -869,6 +870,14 @@ export class GatewayRouter {
       this.app.use('/api', createUsageRouter({
         apiKeys: this.gatewayConfig.gateway.api.keys,
         agents: () => this.agents as unknown as Map<string, UsageAgent>,
+        reader: this.dashboardReader,
+        timezone: () => this.gatewayConfig?.gateway?.timezone || 'UTC',
+      }));
+      // GET /api/v1/agents/:agentId/memory-overview — memory runs + open tasks (GetPod Memory tab).
+      this.app.use('/api', createMemoryOverviewRouter({
+        apiKeys: this.gatewayConfig.gateway.api.keys,
+        agents: () => this.agents as unknown as Map<string, OverviewAgent>,
+        agentsRoot: () => this.agentsRoot(),
         reader: this.dashboardReader,
         timezone: () => this.gatewayConfig?.gateway?.timezone || 'UTC',
       }));

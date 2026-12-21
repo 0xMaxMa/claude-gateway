@@ -1,5 +1,6 @@
 import { readDashboardCharts } from './dashboard-charts';
 import { readAgentUsage } from './agent-usage';
+import { readPendingWork } from './pending-work';
 import {dashboardSince} from '../ui/dashboard-range';
 import { compactionTotals } from './compact-measurements';
 import { contextFootprint } from './context-footprint';
@@ -60,6 +61,7 @@ function read(filename: string, operation: string, options: Record<string, any>)
     const adapter = { all, get, attempt: (id: string) => { const row = get('SELECT payload_json FROM task_attempts WHERE id=?', id); return row ? JSON.parse(row.payload_json) as TaskAttempt : undefined; } };
     if (operation === 'charts') return readDashboardCharts(db, options.scope, options.timezone || 'UTC', options.now);
     if (operation === 'usage') return readAgentUsage(db, options.range, options.bucket, options.timezone || 'UTC', options.now);
+    if (operation === 'pending') return readPendingWork(db, typeof options.owner === 'string' ? options.owner : null);
     if (operation === 'compaction') {
       if (!exists('session_compaction_runs') || !exists('session_compaction_items')) return options.runId ? undefined : [];
       const rows=options.runId ? all('SELECT * FROM session_compaction_runs WHERE id=?',options.runId) : all('SELECT * FROM session_compaction_runs ORDER BY started_at DESC,id DESC LIMIT 100');

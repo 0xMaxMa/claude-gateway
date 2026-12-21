@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { AgentConfig, ApiKey } from '../types';
 import { createApiAuthMiddleware, canAccessAgent, canWriteAgent } from './auth';
 
@@ -19,6 +19,22 @@ const ALLOWED_FILES = new Set([
 const FILENAME_RE = /^[A-Z][A-Z0-9_-]*\.md$/i;
 
 type AuthedRequest = Request & { apiKey: ApiKey };
+
+/**
+ * Strong ETag of a workspace file's content (`""` for a file that does not exist yet),
+ * so an editor can refuse to overwrite a change it has not seen (issue #718).
+ */
+export function workspaceFileEtag(content: string): string {
+  return `"sha256-${createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 32)}"`;
+}
+
+function readContent(filePath: string): string {
+  try {
+    return fs.readFileSync(filePath, 'utf-8');
+  } catch {
+    return ''; // File doesn't exist yet — empty content (not an error)
+  }
+}
 
 function validateFilename(filename: string): string | null {
   if (!FILENAME_RE.test(filename)) return 'Invalid filename format';
@@ -65,15 +81,11 @@ export function createWorkspaceRouter(
       return;
     }
 
-    const filePath = path.join(config.workspace, filename);
-    let content = '';
-    try {
-      content = fs.readFileSync(filePath, 'utf-8');
-    } catch {
-      // File doesn't exist yet — return empty content (not an error)
-    }
-
-    res.json({ filename, content });
+    const content = readContent(path.join(config.workspace, filename));
+    const etag = workspaceFileEtag(content);
+    res.set('ETag', etag);
+    res.set('Cache-Control', 'no-cache');
+    res.json({ filename, content, etag });
   });
 
   /**
@@ -115,6 +127,18 @@ export function createWorkspaceRouter(
     }
 
     const filePath = path.join(config.workspace, filename);
+    // Optional optimistic concurrency: a client that sends If-Match only overwrites the
+    // version it read. Without If-Match the write is unconditional, as before. The read,
+    // compare and write below are synchronous, so no other request can interleave.
+    const ifMatch = req.get('If-Match');
+    if (ifMatch !== undefined && ifMatch.trim() !== '*') {
+      const current = workspaceFileEtag(readContent(filePath));
+      const offered = ifMatch.split(',').map((t) => t.trim().replace(/^W\//, ''));
+      if (!offered.includes(current)) {
+        res.status(412).json({ error: 'etag_mismatch', message: `${filename} changed since it was read`, etag: current });
+        return;
+      }
+    }
     const tmpPath = filePath + '.tmp.' + randomUUID();
     try {
       fs.writeFileSync(tmpPath, body.content, 'utf-8');
@@ -125,7 +149,9 @@ export function createWorkspaceRouter(
       return;
     }
 
-    res.json({ filename, message: 'File saved. CLAUDE.md will auto-reload.' });
+    const etag = workspaceFileEtag(body.content);
+    res.set('ETag', etag);
+    res.json({ filename, message: 'File saved. CLAUDE.md will auto-reload.', etag });
   });
 
   return router;

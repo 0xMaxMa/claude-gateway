@@ -96,6 +96,13 @@ export type LogsCapability = (typeof LOGS_CAPABILITIES)[number];
 /** `usage`: `agent` is `GET /v1/agents/:id/usage` and `GET /v1/usage`, scoped to the agents the key may access. */
 export const USAGE_CAPABILITIES = ['agent'] as const;
 export type UsageCapability = (typeof USAGE_CAPABILITIES)[number];
+/**
+ * `memory_overview`: `activity` and `pending` are the blocks of `GET /v1/agents/:id/memory-overview`;
+ * `etag` means `GET /v1/agents/:id/files/:filename` returns an ETag and `PUT` honours `If-Match`
+ * (older gateways ignore If-Match, so a client must not rely on it without this token).
+ */
+export const MEMORY_OVERVIEW_CAPABILITIES = ['activity', 'pending', 'etag'] as const;
+export type MemoryOverviewCapability = (typeof MEMORY_OVERVIEW_CAPABILITIES)[number];
 
 /** Which optional routers this gateway mounted; a capability is advertised only for a mounted router. */
 export interface MountedFeatures {
@@ -106,13 +113,14 @@ export interface MountedFeatures {
 }
 
 /** The `/control` read-API tokens `apiKey` may use. Without a key (tests) the admin answer is given. */
-export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system' | 'logs' | 'usage'> {
+export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system' | 'logs' | 'usage' | 'memory_overview'> {
   const admin = !apiKey || isAdmin(apiKey);
   return {
     ...(features.apps ? { apps: APPS_CAPABILITIES.filter((t) => admin || !APPS_ADMIN_ONLY.includes(t)) } : {}),
     system: admin ? [...SYSTEM_CAPABILITIES] : [],
     logs: admin && features.logs ? [...LOGS_CAPABILITIES] : [],
     usage: [...USAGE_CAPABILITIES],
+    memory_overview: [...MEMORY_OVERVIEW_CAPABILITIES],
   };
 }
 
@@ -131,6 +139,7 @@ export interface CapabilitiesResponse {
     system: SystemCapability[];
     logs: LogsCapability[];
     usage: UsageCapability[];
+    memory_overview: MemoryOverviewCapability[];
   };
   /** Why `files`, `git`, `sessions` and `processes` are empty; absent when the files API is usable. */
   filesUnavailable?: FilesUnavailable;
