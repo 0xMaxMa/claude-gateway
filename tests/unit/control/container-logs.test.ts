@@ -217,10 +217,50 @@ describe('ContainerLogs.tail', () => {
     const next = `${initial}${t} overflow a\n${t} overflow b\n`;
     const p2 = await new ContainerLogs(fakeDocker({ stdout: next }).run).tail('n8n', { tail: LOGS_MAX_TAIL, since: p1.nextSince! });
     expect(p2.lines.map((l) => l.text)).toEqual(['overflow a', 'overflow b']);
-    expect(p2.truncated).toBe(true);
+    expect(p2.truncated).toBe(false);
     expect(p2.nextSince).not.toBe(p1.nextSince);
     const p3 = await new ContainerLogs(fakeDocker({ stdout: next }).run).tail('n8n', { tail: LOGS_MAX_TAIL, since: p2.nextSince! });
     expect(p3.lines).toEqual([]);
+    const later = `${next}${t} overflow b\n${t} later arrival\n`;
+    const p4 = await new ContainerLogs(fakeDocker({ stdout: later }).run).tail('n8n', { tail: LOGS_MAX_TAIL, since: p3.nextSince! });
+    expect(p4.lines.map((l) => l.text)).toEqual(['overflow b', 'later arrival']);
+    const p5 = await new ContainerLogs(fakeDocker({ stdout: later }).run).tail('n8n', { tail: LOGS_MAX_TAIL, since: p4.nextSince! });
+    expect(p5.lines).toEqual([]);
+  });
+
+  it('keeps duplicate messages distinct after offset conversion and detects a missing boundary', async () => {
+    const t = '2026-12-15T08:59:58.000000001Z';
+    const history = Array.from({ length: LOGS_MAX_TAIL }, (_, i) => `${t} line ${i}\n`).join('');
+    const first = await new ContainerLogs(fakeDocker({ stdout: history }).run).tail('n8n', { tail: LOGS_MAX_TAIL });
+    const second = await new ContainerLogs(fakeDocker({ stdout: `${history}${t} duplicate\n${t} duplicate\n` }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, since: first.nextSince! });
+    expect(second.lines.map((l) => l.text)).toEqual(['duplicate', 'duplicate']);
+    const third = await new ContainerLogs(fakeDocker({ stdout: `${history}${t} duplicate\n${t} duplicate\n${t} duplicate\n` }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, since: second.nextSince! });
+    expect(third.lines.map((l) => l.text)).toEqual(['duplicate']);
+    await expect(new ContainerLogs(fakeDocker({ stdout: `${t} replacement\n` }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, since: third.nextSince! }))
+      .rejects.toMatchObject({ status: 503, code: 'logs_cursor_unavailable' });
+    await expect(new ContainerLogs(fakeDocker({ stdout: `${history}${t} duplicate\n${t} duplicate\n${t} replacement\n` }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, since: third.nextSince! }))
+      .rejects.toMatchObject({ status: 503, code: 'logs_cursor_unavailable' });
+    const capped: DockerRun = async (args) => args[0] === 'ps'
+      ? ok('c-web\tweb\n')
+      : { ...ok(`${history}${t} duplicate\n${t} duplicate\n${t} duplicate\n`), truncated: true };
+    await expect(new ContainerLogs(capped).tail('n8n', { tail: LOGS_MAX_TAIL, since: third.nextSince! }))
+      .rejects.toMatchObject({ status: 503, code: 'logs_cursor_unavailable' });
+  });
+
+  it('binds an offset cursor to its stream filter', async () => {
+    const t = '2026-12-15T08:59:58.000000001Z';
+    const history = Array.from({ length: LOGS_MAX_TAIL }, (_, i) => `${t} out ${i}\n`).join('');
+    const first = await new ContainerLogs(fakeDocker({ stdout: history }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, stream: 'stdout' });
+    const second = await new ContainerLogs(fakeDocker({ stdout: `${history}${t} out new 1\n${t} out new 2\n` }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, stream: 'stdout', since: first.nextSince! });
+    await expect(new ContainerLogs(fakeDocker({ stdout: history }).run)
+      .tail('n8n', { tail: LOGS_MAX_TAIL, stream: 'stderr', since: second.nextSince! }))
+      .rejects.toMatchObject({ status: 400, code: 'invalid_since' });
   });
 
   it('redacts a whole line before cutting it, so the head of a token at the cut is not shown (#724 review)', async () => {

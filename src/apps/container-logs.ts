@@ -26,9 +26,9 @@ import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
  * at that instant. Passed back as `since`, docker is asked for lines at or after
  * that instant (inclusive) and the fingerprinted ones are dropped, so lines
  * docker stamped in the same instant across two polls are neither lost nor
- * repeated while the bounded cursor can hold their fingerprints. When the
- * instant exceeds that cap, `truncated` reports a gap and the cursor advances
- * past that instant to avoid replay. `since` also accepts an RFC 3339 time
+ * repeated. Large same-instant groups use per-stream offsets and boundary
+ * fingerprints. If the boundary cannot be read, follow fails explicitly.
+ * `since` also accepts an RFC 3339 time
  * (inclusive). When more than
  * `tail` lines arrived since the cursor, the oldest are dropped and `truncated`
  * is set, as `GET /v1/logs` does for a follow gap.
@@ -78,20 +78,37 @@ export interface ContainerLogsQuery {
 
 /** Bound cursor size while allowing a full maximum-tail poll at one instant. */
 const MAX_CURSOR_SEEN = LOGS_MAX_TAIL + 1;
+/** Limit the amount of history a follow read may need to replay. */
+const MAX_CURSOR_OFFSET = LOGS_MAX_TAIL * 10;
 const NS_PER_MS = 1_000_000n;
 const NS_PER_S = 1_000_000_000n;
 
-interface FollowCursor { ns: bigint; seen: string[] }
+interface FollowCursor {
+  ns: bigint;
+  seen?: string[]; // Legacy cursor, retained for existing clients.
+  offsets?: [number, number];
+  anchors?: [string | null, string | null];
+  stream?: LogStream;
+}
 
 function encodeFollowCursor(c: FollowCursor): string {
-  return Buffer.from(JSON.stringify({ t: c.ns.toString(), h: c.seen })).toString('base64url');
+  return Buffer.from(JSON.stringify(c.offsets
+    ? { t: c.ns.toString(), o: c.offsets, a: c.anchors, s: c.stream ?? null }
+    : { t: c.ns.toString(), h: c.seen ?? [] })).toString('base64url');
 }
 
 function decodeFollowCursor(raw: string): FollowCursor | null {
   try {
-    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { t?: unknown; h?: unknown };
-    if (typeof v.t !== 'string' || !/^\d{1,25}$/.test(v.t) || !Array.isArray(v.h) || v.h.length > MAX_CURSOR_SEEN) return null;
-    if (!v.h.every((h) => typeof h === 'string' && h.length <= 32)) return null;
+    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { t?: unknown; h?: unknown; o?: unknown; a?: unknown; s?: unknown };
+    if (typeof v.t !== 'string' || !/^\d{1,25}$/.test(v.t)) return null;
+    if (Array.isArray(v.o) && Array.isArray(v.a) && v.o.length === 2 && v.a.length === 2
+      && v.o.every((n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_CURSOR_OFFSET)
+      && v.a.every((h) => h === null || (typeof h === 'string' && h.length === 16))
+      && (v.s === undefined || v.s === null || v.s === 'stdout' || v.s === 'stderr')) {
+      if (v.o.some((n, i) => (n === 0) !== ((v.a as Array<string | null>)[i] === null))) return null;
+      return { ns: BigInt(v.t), offsets: v.o as [number, number], anchors: v.a as [string | null, string | null], stream: v.s === null ? undefined : v.s as LogStream | undefined };
+    }
+    if (!Array.isArray(v.h) || v.h.length > MAX_CURSOR_SEEN || !v.h.every((h) => typeof h === 'string' && h.length <= 32)) return null;
     return { ns: BigInt(v.t), seen: v.h as string[] };
   } catch {
     return null;
@@ -255,9 +272,16 @@ export class ContainerLogs {
     }
 
     const since = query.since ? sinceCursor(query.since) : undefined;
+    if (since?.offsets && since.stream !== query.stream) {
+      throw new ContainerLogsError(400, 'invalid_since', 'The log cursor belongs to a different stream filter');
+    }
     // Following: ask for one line more than fits, plus the cursor's already-seen lines that come
     // back again, so more new lines than `tail` shows up as an overflow instead of a silent cut.
-    const dockerTail = since ? query.tail + since.seen.length + 1 : query.tail;
+    const alreadySeen = since ? (since.offsets ? since.offsets[0] + since.offsets[1] : since.seen!.length) : 0;
+    if (alreadySeen > MAX_CURSOR_OFFSET - query.tail - 1) {
+      throw new ContainerLogsError(503, 'logs_cursor_unavailable', 'The log cursor exceeds the bounded follow window');
+    }
+    const dockerTail = since ? query.tail + alreadySeen + 1 : query.tail;
     const args = ['logs', '--timestamps', '--tail', String(dockerTail)];
     // Inclusive: lines stamped exactly at the cursor come back and are deduped below.
     if (since) args.push('--since', dockerSince(since.ns));
@@ -288,17 +312,33 @@ export class ContainerLogs {
       return a.order - b.order;
     });
 
+    // Keep the unfiltered read to build the next offset cursor. The boundary
+    // fingerprint also detects rotation or a shortened Docker read.
+    const rawLines = lines;
+
     if (since) {
-      // Drop what an earlier poll already returned: older instants, and fingerprinted lines of the cursor's instant.
-      const seen = [...since.seen];
+      const seen = [...(since.seen ?? [])];
+      const offsets: [number, number] = [0, 0];
+      const boundaries: [string | null, string | null] = [null, null];
       lines = lines.filter((l) => {
         if (l.ns === null || l.ns > since.ns) return true;
         if (l.ns < since.ns) return false;
+        if (since.offsets) {
+          if (query.stream && l.stream !== query.stream) return false;
+          const streamIndex = l.stream === 'stdout' ? 0 : 1;
+          offsets[streamIndex]++;
+          if (offsets[streamIndex] === since.offsets[streamIndex]) boundaries[streamIndex] = fingerprint(l);
+          return offsets[streamIndex] > since.offsets[streamIndex];
+        }
         const i = seen.indexOf(fingerprint(l));
         if (i < 0) return true;
         seen.splice(i, 1);
         return false;
       });
+      if (since.offsets && (res.truncated || offsets.some((n, i) => n < since.offsets![i]
+        || boundaries[i] !== since.anchors![i]))) {
+        throw new ContainerLogsError(503, 'logs_cursor_unavailable', 'The log cursor boundary is no longer available');
+      }
     }
 
     let truncated = res.truncated;
@@ -335,14 +375,23 @@ export class ContainerLogs {
     let nextSince: string | null = query.since ?? null;
     if (newest !== null) {
       // Lines of the same instant returned by earlier polls stay seen.
-      if (since && since.ns === newest) newestSeen = [...since.seen, ...newestSeen];
-      // The cursor keeps every same-instant fingerprint while it fits the bound.
-      if (newestSeen.length <= MAX_CURSOR_SEEN) nextSince = encodeFollowCursor({ ns: newest, seen: newestSeen });
-      else {
-        // The bounded fingerprint list cannot represent this instant. Mark the gap and
-        // move past it so subsequent polls do not replay the same lines forever.
-        truncated = true;
-        nextSince = encodeFollowCursor({ ns: newest + 1n, seen: [] });
+      if (since && since.ns === newest && since.seen) newestSeen = [...since.seen, ...newestSeen];
+      if (newestSeen.length <= MAX_CURSOR_SEEN && !since?.offsets) {
+        nextSince = encodeFollowCursor({ ns: newest, seen: newestSeen });
+      } else {
+        const sameInstant = rawLines.filter((l) => l.ns === newest && (!query.stream || l.stream === query.stream));
+        const offsets: [number, number] = [0, 0];
+        const anchors: [string | null, string | null] = [null, null];
+        for (const line of sameInstant) {
+          const index = line.stream === 'stdout' ? 0 : 1;
+          offsets[index]++;
+          anchors[index] = fingerprint(line);
+        }
+        if (offsets[0] + offsets[1] > MAX_CURSOR_OFFSET - query.tail - 1
+          || res.truncated || (since && rawCount >= dockerTail)) {
+          throw new ContainerLogsError(503, 'logs_cursor_unavailable', 'The same-timestamp log group exceeds the bounded follow window');
+        }
+        nextSince = encodeFollowCursor({ ns: newest, offsets, anchors, stream: query.stream });
       }
     }
     return { name: app, service: target.service, lines: kept, truncated, nextSince, redacted: true };
