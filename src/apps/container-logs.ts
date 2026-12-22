@@ -26,7 +26,10 @@ import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
  * at that instant. Passed back as `since`, docker is asked for lines at or after
  * that instant (inclusive) and the fingerprinted ones are dropped, so lines
  * docker stamped in the same instant across two polls are neither lost nor
- * repeated. `since` also accepts an RFC 3339 time (inclusive). When more than
+ * repeated while the bounded cursor can hold their fingerprints. When the
+ * instant exceeds that cap, `truncated` reports a gap and the cursor advances
+ * past that instant to avoid replay. `since` also accepts an RFC 3339 time
+ * (inclusive). When more than
  * `tail` lines arrived since the cursor, the oldest are dropped and `truncated`
  * is set, as `GET /v1/logs` does for a follow gap.
  */
@@ -333,10 +336,14 @@ export class ContainerLogs {
     if (newest !== null) {
       // Lines of the same instant returned by earlier polls stay seen.
       if (since && since.ns === newest) newestSeen = [...since.seen, ...newestSeen];
-      // Keep the earlier cursor when this instant cannot fit. Advancing by a nanosecond
-      // would silently skip later lines stamped at the same instant.
+      // The cursor keeps every same-instant fingerprint while it fits the bound.
       if (newestSeen.length <= MAX_CURSOR_SEEN) nextSince = encodeFollowCursor({ ns: newest, seen: newestSeen });
-      else truncated = true;
+      else {
+        // The bounded fingerprint list cannot represent this instant. Mark the gap and
+        // move past it so subsequent polls do not replay the same lines forever.
+        truncated = true;
+        nextSince = encodeFollowCursor({ ns: newest + 1n, seen: [] });
+      }
     }
     return { name: app, service: target.service, lines: kept, truncated, nextSince, redacted: true };
   }

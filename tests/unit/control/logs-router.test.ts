@@ -191,6 +191,33 @@ describe('GatewayLogReader', () => {
     expect(second.entries.map(e=>e.message)).toEqual(['needle']);
   });
 
+  it('moves a follow cursor through a single line larger than the scan budget', async () => {
+    write('gateway.log', [rec(0)]);
+    const reader = new GatewayLogReader(dir, () => 0);
+    const initial = await reader.read(parseLogQuery({}, []));
+    fs.appendFileSync(path.join(dir, 'gateway.log'), `${'x'.repeat(9 * 1024 * 1024)}\n${rec(1)}\n`);
+    const first = await reader.read(parseLogQuery({ since: initial.nextSince! }, []));
+    expect(first.truncated).toBe(true);
+    expect(first.nextSince).not.toBe(initial.nextSince);
+    const second = await reader.read(parseLogQuery({ since: first.nextSince! }, []));
+    expect(second.entries.map((e) => e.message)).toEqual(['«line over 65536 bytes omitted»', 'event 1']);
+    const idle = await reader.read(parseLogQuery({ since: second.nextSince! }, []));
+    expect(idle.entries).toEqual([]);
+  });
+
+  it('waits for the newline of an oversized line across polls', async () => {
+    write('gateway.log', [rec(0)]);
+    const reader = new GatewayLogReader(dir, () => 0);
+    const initial = await reader.read(parseLogQuery({}, []));
+    fs.appendFileSync(path.join(dir, 'gateway.log'), 'x'.repeat(9 * 1024 * 1024));
+    const first = await reader.read(parseLogQuery({ since: initial.nextSince! }, []));
+    const pending = await reader.read(parseLogQuery({ since: first.nextSince! }, []));
+    expect(pending.entries).toEqual([]);
+    fs.appendFileSync(path.join(dir, 'gateway.log'), `\n${rec(1)}\n`);
+    const complete = await reader.read(parseLogQuery({ since: pending.nextSince! }, []));
+    expect(complete.entries.map((e) => e.message)).toEqual(['«line over 65536 bytes omitted»', 'event 1']);
+  });
+
   it('resumes a capped follow across a rotated generation', async () => {
     write('gateway.log',[rec(0)]);
     const reader=new GatewayLogReader(dir,()=>1);

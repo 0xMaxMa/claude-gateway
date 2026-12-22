@@ -210,6 +210,19 @@ describe('ContainerLogs.tail', () => {
     expect(p3.lines).toEqual([]);
   });
 
+  it('does not replay lines when same-instant follow history exceeds the cursor cap', async () => {
+    const t = '2026-12-15T08:59:58.000000001Z';
+    const initial = Array.from({ length: LOGS_MAX_TAIL }, (_, i) => `${t} line ${i}\n`).join('');
+    const p1 = await new ContainerLogs(fakeDocker({ stdout: initial }).run).tail('n8n', { tail: LOGS_MAX_TAIL });
+    const next = `${initial}${t} overflow a\n${t} overflow b\n`;
+    const p2 = await new ContainerLogs(fakeDocker({ stdout: next }).run).tail('n8n', { tail: LOGS_MAX_TAIL, since: p1.nextSince! });
+    expect(p2.lines.map((l) => l.text)).toEqual(['overflow a', 'overflow b']);
+    expect(p2.truncated).toBe(true);
+    expect(p2.nextSince).not.toBe(p1.nextSince);
+    const p3 = await new ContainerLogs(fakeDocker({ stdout: next }).run).tail('n8n', { tail: LOGS_MAX_TAIL, since: p2.nextSince! });
+    expect(p3.lines).toEqual([]);
+  });
+
   it('redacts a whole line before cutting it, so the head of a token at the cut is not shown (#724 review)', async () => {
     const token = 'T0k3nAbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
     // The token starts 19 bytes before the per-line cap: cut first, only 19 chars would remain, under the 32-char rule.

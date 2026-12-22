@@ -104,19 +104,19 @@ const HEAD_BYTES = 256;
  * between files (the first record's timestamp). Birth time is not used: without statx Node
  * reports the change time there, which moves on every write and would expire every cursor.
  */
-interface FilePos { ino: number; head?: string; headLen?: number; offset: number }
+interface FilePos { ino: number; head?: string; headLen?: number; offset: number; skip?: boolean }
 
 function headHash(head: Buffer): string {
   return createHash('sha256').update(head).digest('base64url').slice(0, 16);
 }
 
 /** A cursor position at `offset` of generation `g`. */
-function posIn(g: Generation, offset: number): FilePos {
-  return { ino: g.ino, head: g.headId, headLen: g.head.length, offset };
+function posIn(g: Generation, offset: number, skip = false): FilePos {
+  return { ino: g.ino, head: g.headId, headLen: g.head.length, offset, ...(skip ? { skip } : {}) };
 }
 
 function encodeCursor(pos: FilePos): string {
-  return Buffer.from(JSON.stringify({ i: pos.ino, h: pos.head, n: pos.headLen, o: pos.offset })).toString('base64url');
+  return Buffer.from(JSON.stringify({ i: pos.ino, h: pos.head, n: pos.headLen, o: pos.offset, ...(pos.skip ? { s: true } : {}) })).toString('base64url');
 }
 
 /** True when `pos` names generation `g`: same inode, same first bytes, offset inside it. */
@@ -129,9 +129,10 @@ function names(pos: FilePos, g: Generation): boolean {
 
 function decodeCursor(raw: string): FilePos | null {
   try {
-    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { i?: unknown; h?: unknown; n?: unknown; o?: unknown };
+    const v = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { i?: unknown; h?: unknown; n?: unknown; o?: unknown; s?: unknown };
     if (!Number.isSafeInteger(v.i) || !Number.isSafeInteger(v.o) || (v.o as number) < 0) return null;
-    const pos: FilePos = { ino: v.i as number, offset: v.o as number };
+    if (v.s !== undefined && v.s !== true) return null;
+    const pos: FilePos = { ino: v.i as number, offset: v.o as number, ...(v.s ? { skip: true } : {}) };
     if (v.h === undefined && v.n === undefined) return pos;
     if (typeof v.h !== 'string' || !/^[A-Za-z0-9_-]{16}$/.test(v.h)) return null;
     if (!Number.isSafeInteger(v.n) || (v.n as number) < 0 || (v.n as number) > HEAD_BYTES) return null;
@@ -216,10 +217,10 @@ interface Generation { file: string; ino: number; head: Buffer; headId: string; 
 interface BackLine { text: string; start: number; tooLong: boolean }
 
 /** Complete newline-terminated lines in file order, stopping at the shared byte budget. */
-async function* readForwards(fd: FileHandle, start: number, end: number, budget: { left: number }): AsyncGenerator<{ text: string; end: number; tooLong: boolean }> {
+async function* readForwards(fd: FileHandle, start: number, end: number, budget: { left: number }, skip = false): AsyncGenerator<{ text: string; end: number; tooLong: boolean; partial?: boolean }> {
   let pos = start;
   let carry = Buffer.alloc(0);
-  let tooLong = false;
+  let tooLong = skip;
   while (pos < end && budget.left > 0) {
     const len = Math.min(CHUNK, end - pos, budget.left);
     const buf = Buffer.alloc(len);
@@ -242,6 +243,11 @@ async function* readForwards(fd: FileHandle, start: number, end: number, budget:
       tooLong = true;
     } else if (!tooLong) carry = Buffer.concat([carry, rest]);
     pos += len;
+  }
+  // Resume inside an oversized line on the next poll, without rereading its bytes.
+  // Keep the placeholder pending until a newline arrives.
+  if (tooLong && (budget.left === 0 || pos === end) && end > start) {
+    yield { text: '', end: pos, tooLong: true, partial: true };
   }
 }
 
@@ -475,8 +481,13 @@ export class GatewayLogReader {
       const end=await completeEnd(gen.fd,gen.size);
       let start=g===startGen && named>=0 ? query.after!.offset : 0;
       if(start>end) {start=0;truncated=true;}
-      cursor=posIn(gen,start);
-      for await(const line of readForwards(gen.fd,start,end,budget)) {
+      cursor=posIn(gen,start,g===startGen && named>=0 && !!query.after!.skip);
+      for await(const line of readForwards(gen.fd,start,end,budget,g===startGen && named>=0 && !!query.after!.skip)) {
+        if(line.partial) {
+          cursor=posIn(gen,line.end,true);
+          truncated=true;
+          break;
+        }
         const entry=line.tooLong ? {ts:null,level:null,message:`«line over ${MAX_LINE_BYTES} bytes omitted»`} as LogEntryOut : toEntry(line.text);
         const matches=(!query.level || (entry.level!==null && LEVEL_RANK[entry.level]>=LEVEL_RANK[query.level])) &&
           (!query.q || `${entry.message} ${entry.data===undefined?'':JSON.stringify(entry.data)}`.toLowerCase().includes(query.q));
