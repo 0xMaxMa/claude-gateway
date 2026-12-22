@@ -80,6 +80,50 @@ export type ProcessesCapability = (typeof PROCESSES_CAPABILITIES)[number];
 export const KNOWLEDGE_CAPABILITIES = ['memory', 'shared_kb'] as const;
 export type KnowledgeCapability = (typeof KNOWLEDGE_CAPABILITIES)[number];
 
+/**
+ * Routes of the GetPod `/control` read APIs (issue #715). `apps`: `stats` is `GET /v1/apps/stats` and
+ * `GET /v1/apps/:name/stats` (any key); `logs` is `GET /v1/apps/:name/logs` (admin key). The key is
+ * advertised only when the apps API is mounted. `system`: `info` is `GET /v1/system`. `logs`: the
+ * `GET /v1/logs` sources, `gateway` and `agent`. Admin-only tokens are left out for other keys.
+ */
+export const APPS_CAPABILITIES = ['stats', 'logs'] as const;
+export type AppsCapability = (typeof APPS_CAPABILITIES)[number];
+const APPS_ADMIN_ONLY: readonly AppsCapability[] = ['logs'];
+export const SYSTEM_CAPABILITIES = ['info'] as const;
+export type SystemCapability = (typeof SYSTEM_CAPABILITIES)[number];
+export const LOGS_CAPABILITIES = ['gateway', 'agent'] as const;
+export type LogsCapability = (typeof LOGS_CAPABILITIES)[number];
+/** `usage`: `agent` is `GET /v1/agents/:id/usage` and `GET /v1/usage`, scoped to the agents the key may access. */
+export const USAGE_CAPABILITIES = ['agent'] as const;
+export type UsageCapability = (typeof USAGE_CAPABILITIES)[number];
+/**
+ * `memory_overview`: `activity` and `pending` are the blocks of `GET /v1/agents/:id/memory-overview`;
+ * `etag` means `GET /v1/agents/:id/files/:filename` returns an ETag and `PUT` honours `If-Match`
+ * (older gateways ignore If-Match, so a client must not rely on it without this token).
+ */
+export const MEMORY_OVERVIEW_CAPABILITIES = ['activity', 'pending', 'etag'] as const;
+export type MemoryOverviewCapability = (typeof MEMORY_OVERVIEW_CAPABILITIES)[number];
+
+/** Which optional routers this gateway mounted; a capability is advertised only for a mounted router. */
+export interface MountedFeatures {
+  /** The apps API (`/v1/apps…`) is mounted: it needs an apps registry and installer. */
+  apps?: boolean;
+  /** `GET /v1/logs` is mounted: it needs a configured log directory. */
+  logs?: boolean;
+}
+
+/** The `/control` read-API tokens `apiKey` may use. Without a key (tests) the admin answer is given. */
+export function controlCapabilities(apiKey?: ApiKey, features: MountedFeatures = {}): Pick<CapabilitiesResponse['capabilities'], 'apps' | 'system' | 'logs' | 'usage' | 'memory_overview'> {
+  const admin = !apiKey || isAdmin(apiKey);
+  return {
+    ...(features.apps ? { apps: APPS_CAPABILITIES.filter((t) => admin || !APPS_ADMIN_ONLY.includes(t)) } : {}),
+    system: admin ? [...SYSTEM_CAPABILITIES] : [],
+    logs: admin && features.logs ? [...LOGS_CAPABILITIES] : [],
+    usage: [...USAGE_CAPABILITIES],
+    memory_overview: [...MEMORY_OVERVIEW_CAPABILITIES],
+  };
+}
+
 export interface CapabilitiesResponse {
   /** Gateway version from package.json. Informational — clients should key off `capabilities`, not parse this. */
   version: string;
@@ -90,6 +134,12 @@ export interface CapabilitiesResponse {
     sessions: SessionsCapability[];
     processes: ProcessesCapability[];
     knowledge: KnowledgeCapability[];
+    /** Absent when the apps API is not mounted. */
+    apps?: AppsCapability[];
+    system: SystemCapability[];
+    logs: LogsCapability[];
+    usage: UsageCapability[];
+    memory_overview: MemoryOverviewCapability[];
   };
   /** Why `files`, `git`, `sessions` and `processes` are empty; absent when the files API is usable. */
   filesUnavailable?: FilesUnavailable;
@@ -118,11 +168,16 @@ export function filesAvailability(config?: GatewayConfig, apiKey?: ApiKey): File
   };
 }
 
-export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, config?: GatewayConfig, apiKey?: ApiKey, filesRoot?: string | null): CapabilitiesResponse {
+export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, config?: GatewayConfig, apiKey?: ApiKey, filesRoot?: string | null, features: MountedFeatures = {}): CapabilitiesResponse {
   const { filesUnavailable, ...tokens } = filesAvailability(config, apiKey);
   return {
     version,
-    capabilities: { cross_channel_message: [...CROSS_CHANNEL_MESSAGE_CHANNELS], ...tokens, knowledge: [...KNOWLEDGE_CAPABILITIES] },
+    capabilities: {
+      cross_channel_message: [...CROSS_CHANNEL_MESSAGE_CHANNELS],
+      ...tokens,
+      knowledge: [...KNOWLEDGE_CAPABILITIES],
+      ...controlCapabilities(apiKey, features),
+    },
     ...(filesUnavailable ? { filesUnavailable } : {}),
     ...(!filesUnavailable && filesRoot ? { filesRoot } : {}),
   };
@@ -137,12 +192,12 @@ export function buildCapabilitiesResponse(version: string = GATEWAY_VERSION, con
  * endpoint 404s rather than serving open access. `apiKeys` is therefore always
  * the configured, non-empty key set.
  */
-export function createCapabilitiesRouter(apiKeys: ApiKey[], config?: GatewayConfig): Router {
+export function createCapabilitiesRouter(apiKeys: ApiKey[], config?: GatewayConfig, features: MountedFeatures = {}): Router {
   const router = Router();
   router.use(createApiAuthMiddleware(apiKeys));
   router.get('/v1/capabilities', async (req: Request, res: Response) => {
     const filesRoot = config && filesEnabled(config) ? await reportedRoot(resolveFilesRoot(config)) : null;
-    res.json(buildCapabilitiesResponse(GATEWAY_VERSION, config, (req as Request & { apiKey: ApiKey }).apiKey, filesRoot));
+    res.json(buildCapabilitiesResponse(GATEWAY_VERSION, config, (req as Request & { apiKey: ApiKey }).apiKey, filesRoot, features));
   });
   return router;
 }

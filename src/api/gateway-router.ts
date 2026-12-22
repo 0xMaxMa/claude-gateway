@@ -47,6 +47,10 @@ import { telegramStateDir } from '../telegram/access';
 import { createCronRouter } from './cron-router';
 import { createMetaRouter } from './meta-router';
 import { createCapabilitiesRouter } from './capabilities';
+import { createSystemRouter } from './system-router';
+import { createLogsRouter, GatewayLogReader } from './logs-router';
+import { createUsageRouter, UsageAgent } from './usage-router';
+import { createMemoryOverviewRouter, OverviewAgent } from './memory-overview-router';
 import { GATEWAY_VERSION } from './gateway-version';
 import { createWorkspaceRouter } from './workspace-router';
 import { createKnowledgeRouter } from './knowledge-router';
@@ -853,7 +857,30 @@ export class GatewayRouter {
     // Mount the capability manifest (GET /api/v1/capabilities) so clients can
     // feature-detect this build instead of pinning to a version number.
     if (this.gatewayConfig?.gateway?.api?.keys?.length) {
-      this.app.use('/api', createCapabilitiesRouter(this.gatewayConfig.gateway.api.keys, this.gatewayConfig));
+      const appsMounted = !!(this.appsRegistry && this.appInstaller && this.appRegistryClient);
+      const logDir = this.gatewayConfig.gateway.logDir;
+      this.app.use('/api', createCapabilitiesRouter(this.gatewayConfig.gateway.api.keys, this.gatewayConfig, { apps: appsMounted, logs: !!logDir }));
+      // GET /api/v1/system — pod OS, boot uptime, gateway runtime (admin key; GetPod /control).
+      this.app.use('/api', createSystemRouter(this.gatewayConfig.gateway.api.keys));
+      // GET /api/v1/logs — redacted gateway/agent log pages (admin key; GetPod /control).
+      if (logDir) {
+        this.app.use('/api', createLogsRouter(this.gatewayConfig.gateway.api.keys, new GatewayLogReader(logDir), () => [...this.agents.keys()]));
+      }
+      // GET /api/v1/agents/:agentId/usage and /api/v1/usage — token usage per agent (GetPod /control).
+      this.app.use('/api', createUsageRouter({
+        apiKeys: this.gatewayConfig.gateway.api.keys,
+        agents: () => this.agents as unknown as Map<string, UsageAgent>,
+        reader: this.dashboardReader,
+        timezone: () => this.gatewayConfig?.gateway?.timezone || 'UTC',
+      }));
+      // GET /api/v1/agents/:agentId/memory-overview — memory runs + open tasks (GetPod Memory tab).
+      this.app.use('/api', createMemoryOverviewRouter({
+        apiKeys: this.gatewayConfig.gateway.api.keys,
+        agents: () => this.agents as unknown as Map<string, OverviewAgent>,
+        agentsRoot: () => this.agentsRoot(),
+        reader: this.dashboardReader,
+        timezone: () => this.gatewayConfig?.gateway?.timezone || 'UTC',
+      }));
     }
 
     // Mount apps router (admin routes for installing/managing apps)

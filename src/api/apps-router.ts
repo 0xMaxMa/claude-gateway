@@ -5,6 +5,8 @@ import { AppsRegistry, AppEntry } from '../apps/registry';
 import { AppInstaller } from '../apps/installer';
 import { RegistryClient } from '../apps/registry-client';
 import { assertValidHostPort } from '../apps/compose-generator';
+import { AppRuntimeStats } from '../apps/runtime-stats';
+import { ContainerLogs, ContainerLogsError, parseContainerLogsQuery } from '../apps/container-logs';
 
 type AuthedRequest = Request & { apiKey: ApiKey };
 
@@ -93,6 +95,11 @@ export function createAppsRouter(
   installer: AppInstaller,
   registryClient: RegistryClient,
   apiKeys: ApiKey[],
+  stats: AppRuntimeStats = new AppRuntimeStats({
+    list: () => registry.list(),
+    isRestoring: (name) => installer.isRestoring(name),
+  }),
+  logs: ContainerLogs = new ContainerLogs(),
 ): Router {
   const router = Router();
 
@@ -229,6 +236,60 @@ export function createAppsRouter(
       return;
     }
     res.json(job);
+  });
+
+  // ── Runtime stats (read-only, any authenticated key; issue #683) ───────────
+  // Registered before `/v1/apps/:name` so `stats` is never read as an app name.
+
+  /** GET /api/v1/apps/stats — per-container stats, health and uptime for every installed app */
+  router.get('/v1/apps/stats', async (_req: Request, res: Response) => {
+    try {
+      res.json(await stats.all());
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  /** GET /api/v1/apps/:name/stats — the same entry for one app */
+  router.get('/v1/apps/:name/stats', async (req: Request, res: Response) => {
+    try {
+      const entry = await stats.one(req.params.name);
+      if (!entry) {
+        res.status(404).json({ error: `App "${req.params.name}" not found` });
+        return;
+      }
+      res.json(entry);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  /**
+   * GET /api/v1/apps/:name/logs — bounded, redacted container log tail (admin only; issue #684).
+   * Query: service, tail (≤ 1000), since (RFC 3339), stream (stdout|stderr).
+   */
+  router.get('/v1/apps/:name/logs', async (req: Request, res: Response) => {
+    const authed = req as AuthedRequest;
+    if (!isAdmin(authed.apiKey)) {
+      res.status(403).json({ error: 'Admin access required to read app logs' });
+      return;
+    }
+    try {
+      const query = parseContainerLogsQuery(req.query as Record<string, unknown>);
+      const app = await registry.get(req.params.name);
+      if (!app) {
+        res.status(404).json({ error: `App "${req.params.name}" not found` });
+        return;
+      }
+      res.set('Cache-Control', 'no-store');
+      res.json(await logs.tail(app.name, query));
+    } catch (err) {
+      if (err instanceof ContainerLogsError) {
+        res.status(err.status).json({ error: err.code, message: err.message, ...err.extra });
+        return;
+      }
+      res.status(500).json({ error: 'logs_failed' });
+    }
   });
 
   /** GET /api/v1/apps/:name — app info + status */

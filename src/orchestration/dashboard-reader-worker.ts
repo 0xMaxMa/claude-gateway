@@ -1,4 +1,6 @@
 import { readDashboardCharts } from './dashboard-charts';
+import { readAgentUsage } from './agent-usage';
+import { readPendingWork } from './pending-work';
 import {dashboardSince} from '../ui/dashboard-range';
 import { compactionTotals } from './compact-measurements';
 import { contextFootprint } from './context-footprint';
@@ -58,9 +60,15 @@ function read(filename: string, operation: string, options: Record<string, any>)
     const providerWaiting = (entityId: string, state?: string) => readDashboardProviderWait(get, hasProviderWaits, entityId, state);
     const adapter = { all, get, attempt: (id: string) => { const row = get('SELECT payload_json FROM task_attempts WHERE id=?', id); return row ? JSON.parse(row.payload_json) as TaskAttempt : undefined; } };
     if (operation === 'charts') return readDashboardCharts(db, options.scope, options.timezone || 'UTC', options.now);
+    if (operation === 'usage') return readAgentUsage(db, options.range, options.bucket, options.timezone || 'UTC', options.now);
+    if (operation === 'pending') return readPendingWork(db, typeof options.owner === 'string' ? options.owner : null);
     if (operation === 'compaction') {
       if (!exists('session_compaction_runs') || !exists('session_compaction_items')) return options.runId ? undefined : [];
-      const rows=options.runId ? all('SELECT * FROM session_compaction_runs WHERE id=?',options.runId) : all('SELECT * FROM session_compaction_runs ORDER BY started_at DESC,id DESC LIMIT 100');
+      const before=options.before && typeof options.before.s==='number' && typeof options.before.i==='string' ? options.before : null;
+      const limit=Math.min(101,Math.max(1,Number(options.limit)||100));
+      const rows=options.runId ? all('SELECT * FROM session_compaction_runs WHERE id=?',options.runId)
+        : before ? all('SELECT * FROM session_compaction_runs WHERE started_at < ? OR (started_at = ? AND id < ?) ORDER BY started_at DESC,id DESC LIMIT ?',before.s,before.s,before.i,limit)
+          : all('SELECT * FROM session_compaction_runs ORDER BY started_at DESC,id DESC LIMIT ?',limit);
       const runs=rows.map(row=>{
         const counts=get("SELECT COUNT(*) total,SUM(json_extract(payload_json,'$.status')='completed') completed,SUM(json_extract(payload_json,'$.status')='failed') failed FROM session_compaction_items WHERE run_id=?",row.id)!;
         const completed=all("SELECT payload_json FROM session_compaction_items WHERE run_id=? AND json_extract(payload_json,'$.status')='completed' LIMIT 1000",row.id).map(item=>JSON.parse(item.payload_json));

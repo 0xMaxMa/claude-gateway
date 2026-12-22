@@ -369,6 +369,16 @@ ${(opts.extraBinds ?? []).map((b) => `      - ./${b.rel}:${b.target}`).join('\n'
       expect(job.result?.proxyUrls).toBeDefined();
     });
 
+    it('refuses an app named after a fixed /v1/apps route segment such as "stats" (#724 review)', async () => {
+      for (const name of ['stats', 'registry']) {
+        const installer = makeInstaller();
+        const job = await waitForJob(installer, installer.install({ localPath: makeAppDir(srcDir, name) }), 5000);
+        expect(job.status).toBe('failed');
+        expect(job.error).toContain('reserved');
+        expect(await registry.get(name)).toBeUndefined();
+      }
+    });
+
     it('registers proxy routes on success', async () => {
       const appDir = makeAppDir(srcDir, 'my-app');
       const installer = makeInstaller();

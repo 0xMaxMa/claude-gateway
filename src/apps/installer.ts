@@ -272,6 +272,12 @@ const IMAGE_PROBE_TIMEOUT_MS = 30_000;
 const RESTORE_MAX_CONCURRENCY = 4;
 const COMMIT_RE = /^[0-9a-f]{40}$/;
 const APP_NAME_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+/**
+ * Fixed path segments under `/api/v1/apps/` (see apps-router.ts). They are registered before
+ * `/v1/apps/:name`, so an app with one of these names could not be read at `GET /v1/apps/<name>`;
+ * a new install may not take one. Already-installed apps are left alone.
+ */
+export const RESERVED_APP_NAMES: ReadonlySet<string> = new Set(['registry', 'install', 'inspect', 'jobs', 'stats', 'housekeeping']);
 
 /**
  * Validate an IANA timezone from config before it reaches `Intl.DateTimeFormat`.
@@ -1735,6 +1741,9 @@ export class AppInstaller {
 
     if (!APP_NAME_RE.test(appYaml.name)) {
       throw new Error(`Invalid app name in app.yaml: "${appYaml.name}"`);
+    }
+    if (RESERVED_APP_NAMES.has(appYaml.name)) {
+      throw new Error(`App name "${appYaml.name}" is reserved by the apps API; rename the app in app.yaml`);
     }
     version = appYaml.version;
     // Switch lock to canonical app name (atomic: add canonical before removing tentative)

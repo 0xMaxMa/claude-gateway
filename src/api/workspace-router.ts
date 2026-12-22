@@ -4,6 +4,7 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { AgentConfig, ApiKey } from '../types';
 import { createApiAuthMiddleware, canAccessAgent, canWriteAgent } from './auth';
+import { contentHash } from './content-hash';
 
 const MAX_FILE_SIZE = 1 * 1024 * 1024; // 1MB
 
@@ -19,6 +20,40 @@ const ALLOWED_FILES = new Set([
 const FILENAME_RE = /^[A-Z][A-Z0-9_-]*\.md$/i;
 
 type AuthedRequest = Request & { apiKey: ApiKey };
+
+/**
+ * Strong ETag of a workspace file's content, so an editor can refuse to overwrite a change
+ * it has not seen (issue #718): the note API's content tag ({@link contentHash}), quoted as
+ * an HTTP entity-tag. A file that does not exist yet is served as empty content and tagged
+ * as such.
+ */
+export function workspaceFileEtag(content: string): string {
+  return `"${contentHash(content)}"`;
+}
+
+/** The file's content, or null when it does not exist yet. */
+function readContent(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Evaluate `If-Match` against the file (RFC 9110 §13.1.1): `*` holds only when the file
+ * exists; otherwise one of the listed tags must equal the current one by strong comparison,
+ * so a weak `W/` tag never matches. A missing file compares as empty content, matching
+ * what GET served for it. A bare tag (the note API's unquoted form) is read as quoted.
+ */
+function ifMatchHolds(header: string, current: string | null): boolean {
+  if (header.trim() === '*') return current !== null;
+  const etag = workspaceFileEtag(current ?? '');
+  return header
+    .split(',')
+    .map((t) => t.trim())
+    .some((t) => !t.startsWith('W/') && (t.startsWith('"') ? t : `"${t}"`) === etag);
+}
 
 function validateFilename(filename: string): string | null {
   if (!FILENAME_RE.test(filename)) return 'Invalid filename format';
@@ -65,15 +100,11 @@ export function createWorkspaceRouter(
       return;
     }
 
-    const filePath = path.join(config.workspace, filename);
-    let content = '';
-    try {
-      content = fs.readFileSync(filePath, 'utf-8');
-    } catch {
-      // File doesn't exist yet — return empty content (not an error)
-    }
-
-    res.json({ filename, content });
+    const content = readContent(path.join(config.workspace, filename)) ?? ''; // not created yet: empty, not an error
+    const etag = workspaceFileEtag(content);
+    res.set('ETag', etag);
+    res.set('Cache-Control', 'no-cache');
+    res.json({ filename, content, etag });
   });
 
   /**
@@ -115,6 +146,18 @@ export function createWorkspaceRouter(
     }
 
     const filePath = path.join(config.workspace, filename);
+    // Optional optimistic concurrency: a client that sends If-Match only overwrites the
+    // version it read. Without If-Match the write is unconditional, as before. The read,
+    // compare and write below are synchronous, so no other request can interleave.
+    const ifMatch = req.get('If-Match');
+    if (ifMatch !== undefined) {
+      const current = readContent(filePath);
+      if (!ifMatchHolds(ifMatch, current)) {
+        const message = current === null && ifMatch.trim() === '*' ? `${filename} does not exist` : `${filename} changed since it was read`;
+        res.status(412).json({ error: 'etag_mismatch', message, etag: workspaceFileEtag(current ?? '') });
+        return;
+      }
+    }
     const tmpPath = filePath + '.tmp.' + randomUUID();
     try {
       fs.writeFileSync(tmpPath, body.content, 'utf-8');
@@ -125,7 +168,9 @@ export function createWorkspaceRouter(
       return;
     }
 
-    res.json({ filename, message: 'File saved. CLAUDE.md will auto-reload.' });
+    const etag = workspaceFileEtag(body.content);
+    res.set('ETag', etag);
+    res.json({ filename, message: 'File saved. CLAUDE.md will auto-reload.', etag });
   });
 
   return router;

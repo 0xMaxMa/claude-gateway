@@ -16,13 +16,19 @@ async function auditFile(filename: string): Promise<string> {
   } finally { await handle?.close(); }
 }
 export interface MaintenanceReader { readonly workspacePath?: string; getDashboardSource?: () => {filename:string}; sessionCompactionReport?: () => Promise<{runs?: any[]; schedule: any}>; }
-export async function readMemoryActivity(agents: Map<string, MaintenanceReader>, root: string, readCompactions?: (filename:string,agent:string)=>Promise<any[]>) {
+export interface ActivityPage { before?: { s: number; i: string } | null; limit?: number }
+function inPage(run: { startedAt: number; id: unknown }, before?: ActivityPage['before']): boolean {
+  return !before || run.startedAt < before.s || (run.startedAt === before.s && String(run.id).localeCompare(before.i) < 0);
+}
+export async function readMemoryActivity(agents: Map<string, MaintenanceReader>, root: string, readCompactions?: (filename:string,agent:string,page?:ActivityPage)=>Promise<any[]>, page?: ActivityPage) {
   const runs: any[] = [], schedules: any[] = [], unavailable: string[] = [];
   for (const [agent, runner] of agents) {
     try {
       const dir = path.join(runner.workspacePath ?? path.join(root,agent,'workspace'), '.dreaming');
       const [diary, promotions, accepted] = await Promise.all(['DREAMS.md','promotions.jsonl','accepted.jsonl'].map(name => auditFile(path.join(dir,name))));
-      for (const run of parseDreamReport(diary,promotions,accepted).slice(0,100)) {
+      const dreamRuns = parseDreamReport(diary,promotions,accepted);
+      for (const run of page ? dreamRuns : dreamRuns.slice(0,100)) {
+        if (!inPage({startedAt:run.ts,id:'dream:'+agent+':'+run.ts},page?.before)) continue;
         const pending = run.mode === 'propose' ? run.proposals.filter(p=>!p.accepted).length : 0;
         runs.push({...run, id:'dream:'+agent+':'+run.ts, agent, kind:'memory_dream', startedAt:run.ts, endedAt:run.ts,
           status:pending?'pending':/fail|error/.test(run.outcome)?'failed':/skip/.test(run.outcome)?'skipped':'completed', pendingProposals:pending});
@@ -31,12 +37,13 @@ export async function readMemoryActivity(agents: Map<string, MaintenanceReader>,
     try {
       const report = await runner.sessionCompactionReport?.();
       const source=runner.getDashboardSource?.();
-      const recorded=source&&readCompactions ? await readCompactions(source.filename,agent) : report?.runs??[];
-      runs.push(...(recorded??[]).slice(0,100).map(run=>({...run,agent,kind:'session_compaction'})));
+      const recorded=source&&readCompactions ? await readCompactions(source.filename,agent,page) : report?.runs??[];
+      runs.push(...(page ? (recorded??[]) : (recorded??[]).slice(0,100)).filter(run=>inPage(run,page?.before)).map(run=>({...run,agent,kind:'session_compaction'})));
       if(report)schedules.push({agent,...report.schedule});
     } catch { unavailable.push(agent+': compaction audit unavailable'); }
   }
   runs.sort((a,b)=>b.startedAt-a.startedAt || String(b.id).localeCompare(String(a.id)));
+  if (page?.limit !== undefined) runs.length = Math.min(runs.length,page.limit);
   return {runs,schedules,agents:[...agents.keys()].sort(),unavailable};
 }
 export function activitySummary(run: any) {

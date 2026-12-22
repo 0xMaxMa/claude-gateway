@@ -18,6 +18,9 @@ Manage Docker-compose apps installed on the gateway. Apps can be sourced from th
 | `POST` | `/api/v1/apps/install` | Admin | Start async install → returns `jobId` |
 | `POST` | `/api/v1/apps/inspect` | Admin | Read-only preview of a source → required/generated secrets (no install) |
 | `GET` | `/api/v1/apps/jobs/:jobId` | Key | Poll install/update job status + logs |
+| `GET` | `/api/v1/apps/stats` | Key | Per-container stats, health and uptime for every installed app |
+| `GET` | `/api/v1/apps/:name/stats` | Key | The same for one app |
+| `GET` | `/api/v1/apps/:name/logs` | Admin | Bounded, redacted tail of one service's container log |
 | `GET` | `/api/v1/apps/:name` | Key | Get installed app info |
 | `DELETE` | `/api/v1/apps/:name` | Admin | Uninstall app (docker down + cleanup) |
 | `POST` | `/api/v1/apps/:name/start` | Admin | Start stopped app |
@@ -315,6 +318,123 @@ When `status` is `failed`, `error` contains the failure message. If the containe
 | 404 | Job ID not found |
 
 ---
+
+## GET /api/v1/apps/stats {#get-apiv1appsstats}
+
+Per-container CPU, memory, network, health and uptime for **every** installed app,
+in one call. Built for dashboards that poll (the GetPod `/control` apps table):
+one request costs at most four docker calls no matter how many apps are installed,
+and `GET /api/v1/apps` is never slowed down by it.
+
+**Auth:** any valid API key (same as `GET /api/v1/apps`). Advertised as
+`capabilities.apps: ["stats"]` by [`GET /api/v1/capabilities`](/api/system#capabilities);
+older gateways do not have the key and answer this path with the app lookup's `404`.
+
+```json
+{
+  "sampledAt": "2026-12-15T09:00:00.000Z",
+  "stale": false,
+  "engine": "ok",
+  "apps": [
+    {
+      "name": "n8n",
+      "status": "running",
+      "containers": [
+        {
+          "service": "web",
+          "container": "n8n-web",
+          "image": "n8nio/n8n:1.80.0",
+          "state": "running",
+          "health": "healthy",
+          "startedAt": "2026-12-10T03:11:00Z",
+          "uptimeSec": 452940,
+          "restartCount": 0,
+          "cpuPercent": 1.8,
+          "memoryBytes": 73400320,
+          "memoryLimitBytes": 536870912,
+          "netRxBytes": 1050000,
+          "netTxBytes": 524000
+        }
+      ]
+    }
+  ],
+  "images": { "count": 8, "sizeBytes": 4617089843 }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `sampledAt` | When docker was sampled. Samples are cached for 5 s and shared between concurrent callers. |
+| `stale` | `true` when the latest refresh failed and the previous sample (at most 60 s old) is served instead. |
+| `engine` | `ok`, or `unreachable` when docker is missing, fails or times out (5 s) and there is no recent sample. Then every app is listed with `containers: []`. The status code is still `200`. |
+| `apps[].status` | The stored app status (the same value `GET /api/v1/apps` starts from). `restoring: true` is added while the boot-time restore owns the app. |
+| `containers[]` | Containers of the app's compose project (`com.docker.compose.project` = app name), sorted by name. Empty when none exist. |
+| `health` | `healthy`, `unhealthy`, `starting`, or `none` when the container has **no healthcheck** (never reported as healthy). |
+| `startedAt`, `uptimeSec` | Only for a running container; `null` otherwise. |
+| `cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `netRxBytes`, `netTxBytes` | From `docker stats --no-stream`. `null` (never `0`) for a stopped container and for every container of an app that is `building` or restoring; no `docker stats` call is made for those. `memoryLimitBytes` is the host memory when the container has no limit. |
+| `images` | Count and total size of the images the installed apps' containers use (cached 60 s). Other compose stacks on the host are not counted. Absent if docker could not report it and there is no earlier summary. |
+| `degraded` | Present only when part of the sample failed while `docker ps`/`docker inspect` answered: `"stats"` (`docker stats` failed, timed out, or exited non-zero without a row for a running container — state, health and uptime are real, CPU/memory/network are `null` for the containers it missed) and/or `"images"` (`images` is the last good summary, or absent). |
+
+Unknown is always `null` (or `none` for health), never `0`.
+
+A new app cannot be named after a fixed segment of these routes (`stats`, `registry`,
+`jobs`, `install`, `inspect`, `housekeeping`): the install job fails with a "reserved"
+error. An app with such a name installed by an older gateway still works and is listed
+here and in `GET /api/v1/apps`, but `GET /api/v1/apps/stats` returns this report rather
+than that app's entry; read it with `GET /api/v1/apps/stats/stats`.
+
+## GET /api/v1/apps/:name/stats {#get-apiv1appsnamestats}
+
+The entry of one app from [`GET /api/v1/apps/stats`](#get-apiv1appsstats), with the
+sample metadata merged in: `{ sampledAt, stale, engine, name, status, containers }`.
+`404` when the app is not installed. It shares the same 5 s cache.
+
+---
+
+## GET /api/v1/apps/:name/logs {#get-apiv1appsnamelogs}
+
+The newest lines of one service's container log, redacted. Built for the GetPod
+`/control` log modal.
+
+**Auth:** admin API key only (`401` without a key, `403` for any other key).
+Advertised as `"logs"` in `capabilities.apps`, for admin keys only.
+
+| Query | Default | Meaning |
+|-------|---------|---------|
+| `service` | — | Compose service name. Required when the app has more than one service; optional for a single-service app. |
+| `tail` | `200` | Newest lines to return, at most `1000` (larger values are clamped). |
+| `since` | — | An RFC 3339 time (only lines docker received at or after it), or the previous response's `nextSince` to follow. |
+| `stream` | both | `stdout` or `stderr`. |
+
+```json
+{
+  "name": "n8n",
+  "service": "web",
+  "lines": [
+    { "ts": "2026-12-15T08:59:58.123Z", "stream": "stdout", "text": "server listening on :5678" }
+  ],
+  "truncated": false,
+  "nextSince": "eyJ0IjoiMTc2NTc4OTE5ODEyMzQ1Njc4OSIsImgiOlsiYjdIbmY1Q0Zfc0Y1QWVYMyJdfQ",
+  "redacted": true
+}
+```
+
+- Lines are oldest first. `ts` is docker's receive time at millisecond precision (`null` if docker printed none). `stream` is the real stream, because the route reads `docker logs` with stdout and stderr kept apart.
+- **Redaction:** every `text` passes the gateway's secret rules: bearer and `Authorization` values, `Cookie`/`Set-Cookie` values, `*_TOKEN`/`*_SECRET`/`*_KEY`/`PASSWORD`-style assignments, URL userinfo, `sk-…` keys and long opaque tokens. Ids or hashes of 32+ characters are also masked as `«redacted-token»`; that over-redaction is deliberate.
+- Multi-line quoted credential headers, folded HTTP headers and quoted string concatenations are masked across the lines available in each stream batch, before display limits are applied. If the opening header was already lost to retention or a tail/read boundary, its continuation cannot be recognised from context that is no longer available. Redaction is best effort; avoid logging credentials at the source.
+- **Bounds:** a line is redacted whole, then cut at 4 KiB; a response is cut at 256 KiB (oldest lines dropped first, `truncated: true`), and docker gets 5 s. When docker prints more than the read cap (very long lines), the newest lines are kept and `truncated` is `true`. Nothing is cached or written to disk.
+- **Follow** is cursor polling, not a stream: call again every 2–3 s with `since=<nextSince>` and the same `stream` filter. `nextSince` is opaque: it tracks the newest returned Docker timestamp and the lines already returned at that instant. Same-timestamp arrivals, including identical messages, are returned once while their history remains in the bounded read window. If that history cannot be checked because of rotation, the read cap, or a very large same-timestamp group, the route returns `503 logs_cursor_unavailable` instead of silently advancing the cursor. A client may restart with a fresh time, accepting a possible gap. When nothing new arrived, `nextSince` is your `since` unchanged. If more than `tail` lines arrived since the last poll, the newest `tail` are returned and `truncated` is `true` (a gap), as in [`GET /api/v1/logs`](/api/system#get-apiv1logs).
+- **No level filter.** Container output has no level field, and guessing one from words in the text is a heuristic this gateway does not use. `level=` answers `400 unsupported_filter`; filter by `stream` instead.
+- Retention is whatever docker keeps. Apps installed or updated from this release on use the `json-file` driver with `max-size: 10m` and `max-file: 3`; existing apps keep their current settings until they are reinstalled or updated.
+
+| Status | Body `error` | When |
+|--------|--------------|------|
+| `200` | — | Also when the app has no containers yet (`lines: []`). A stopped container's last lines are still returned. |
+| `400` | `invalid_tail`, `invalid_since`, `invalid_stream`, `invalid_service`, `unsupported_filter` | Bad query. |
+| `400` | `service_required` | The app has several services; the body lists them in `services`. |
+| `404` | — / `service_not_found` | The app is not installed, or it has no such service (`services` lists the real ones). |
+| `503` | `logs_unavailable` | Docker is missing, failed (any non-zero `docker logs` exit, even when the output was over the cap) or timed out. Docker's own error text is never returned, and never appears as a log line. |
+| `503` | `logs_cursor_unavailable` | The bounded follow read cannot verify its previous same-timestamp boundary. The cursor is not advanced. |
 
 ## GET /api/v1/apps/:name {#get-apiv1appsname}
 

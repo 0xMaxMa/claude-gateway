@@ -33,9 +33,9 @@ function truncateLine(line: string, maxLength: number): string {
  *  tail — most recent). */
 export function selectDiagnosticLines(content: string, maxLines = MAX_DIAG_LINES, maxLineLength = MAX_LINE_LENGTH): string[] {
   const picked: string[] = [];
-  for (const line of content.split('\n')) {
+  for (const line of redactLine(content).split('\n')) {
     if (/\bWARN\b|\bERROR\b|submit-diag/i.test(line)) {
-      picked.push(truncateLine(redactLine(line), maxLineLength));
+      picked.push(truncateLine(line, maxLineLength));
     }
   }
   return picked.length > maxLines ? picked.slice(picked.length - maxLines) : picked;
