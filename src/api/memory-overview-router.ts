@@ -85,17 +85,19 @@ export function createMemoryOverviewRouter(deps: MemoryOverviewDeps): Router {
   const path = '/v1/agents/:agentId/memory-overview';
   router.use(path, createApiAuthMiddleware(deps.apiKeys));
 
-  const activityOf = (agentId: string, agent: OverviewAgent) => {
-    const hit = cache.get(agentId);
+  const activityOf = (agentId: string, agent: OverviewAgent, before: Cursor | null, limit: number) => {
+    const key = JSON.stringify([agentId,before,limit]);
+    const hit = cache.get(key);
     if (hit && hit.until > now()) return hit.value;
     const value = readMemoryActivity(
       new Map([[agentId, agent]]),
       deps.agentsRoot(),
-      (filename, id) => deps.reader.read('compaction', filename, { agentId: id }),
+      (filename, id, page) => deps.reader.read('compaction', filename, { agentId: id, before: page?.before, limit: page?.limit }),
+      {before,limit:limit+1},
     );
     if (cache.size >= 64) cache.delete(cache.keys().next().value!);
-    cache.set(agentId, { until: now() + ACTIVITY_CACHE_MS, value });
-    value.catch(() => cache.delete(agentId));
+    cache.set(key, { until: now() + ACTIVITY_CACHE_MS, value });
+    value.catch(() => cache.delete(key));
     return value;
   };
 
@@ -136,7 +138,7 @@ export function createMemoryOverviewRouter(deps: MemoryOverviewDeps): Router {
     try {
       const since = dashboardSince(range, now(), deps.timezone() || 'UTC');
       const [activity, pending] = await Promise.all([
-        activityOf(agentId, agent),
+        activityOf(agentId, agent, before, limit),
         (async (): Promise<PendingWork | null> => {
           const source = agent.getDashboardSource?.();
           if (!source || source.enabled === false) return null;

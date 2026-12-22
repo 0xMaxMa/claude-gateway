@@ -73,8 +73,8 @@ export interface ContainerLogsQuery {
   stream?: LogStream;
 }
 
-/** At most this many same-instant fingerprints ride in a cursor; past it the instant is skipped. */
-const MAX_CURSOR_SEEN = 64;
+/** Bound cursor size while allowing a full maximum-tail poll at one instant. */
+const MAX_CURSOR_SEEN = LOGS_MAX_TAIL + 1;
 const NS_PER_MS = 1_000_000n;
 const NS_PER_S = 1_000_000_000n;
 
@@ -333,9 +333,10 @@ export class ContainerLogs {
     if (newest !== null) {
       // Lines of the same instant returned by earlier polls stay seen.
       if (since && since.ns === newest) newestSeen = [...since.seen, ...newestSeen];
-      nextSince = newestSeen.length <= MAX_CURSOR_SEEN
-        ? encodeFollowCursor({ ns: newest, seen: newestSeen })
-        : encodeFollowCursor({ ns: newest + 1n, seen: [] });
+      // Keep the earlier cursor when this instant cannot fit. Advancing by a nanosecond
+      // would silently skip later lines stamped at the same instant.
+      if (newestSeen.length <= MAX_CURSOR_SEEN) nextSince = encodeFollowCursor({ ns: newest, seen: newestSeen });
+      else truncated = true;
     }
     return { name: app, service: target.service, lines: kept, truncated, nextSince, redacted: true };
   }

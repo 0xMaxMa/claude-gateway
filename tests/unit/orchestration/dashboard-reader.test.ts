@@ -109,6 +109,8 @@ test('compaction reader is read-only and separates bounded summaries from detail
   });
   const runs=await reader.read('compaction',file,{agentId:'a'});
   expect(runs).toHaveLength(100);expect(runs[0]).toMatchObject({id:'run-100',itemCount:1001,completedSessions:1001});expect(runs[0].items).toBeUndefined();
+  const next=await reader.read('compaction',file,{agentId:'a',before:{s:1,i:'run-1'},limit:2});
+  expect(next.map((r:{id:string})=>r.id)).toEqual(['run-0']);
   const detail=await reader.read('compaction',file,{agentId:'a',runId:'run-100'});expect(detail.items).toHaveLength(1000);expect(detail.itemCount).toBe(1001);expect(detail.items[0].afterTokens).toBeNull();
   expect(await reader.read('compaction',file,{agentId:'a',runId:'missing'})).toBeUndefined();
  }finally{await reader.close();store.close();rmSync(root,{recursive:true,force:true});}

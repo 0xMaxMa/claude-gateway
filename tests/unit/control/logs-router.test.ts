@@ -148,6 +148,61 @@ describe('GatewayLogReader', () => {
     expect(third).toMatchObject({ entries: [], truncated: false, nextSince: second.nextSince });
   });
 
+  it('resumes follow after a tail cap without skipping pending entries', async () => {
+    write('gateway.log', [rec(0)]);
+    const reader=new GatewayLogReader(dir,()=>0);
+    const initial=await reader.read(parseLogQuery({},[]));
+    fs.appendFileSync(path.join(dir,'gateway.log'),range(1,6).map(i=>`${rec(i)}\n`).join(''));
+    const seen:number[]=[];
+    let since=initial.nextSince!;
+    for(let i=0;i<3;i++) {
+      const page=await reader.read(parseLogQuery({since,tail:'2'},[]));
+      seen.push(...page.entries.map(e=>Number(e.message.slice(6))));
+      since=page.nextSince!;
+    }
+    expect(seen).toEqual(range(1,6));
+  });
+
+  it('resumes follow after the response byte cap', async () => {
+    write('gateway.log',[rec(0)]);
+    const reader=new GatewayLogReader(dir,()=>0);
+    const initial=await reader.read(parseLogQuery({},[]));
+    fs.appendFileSync(path.join(dir,'gateway.log'),range(1,12).map(i=>`${rec(i,'info',{message:`event ${i} ${'x'.repeat(32000)}`})}\n`).join(''));
+    const seen:number[]=[];
+    let since=initial.nextSince!;
+    for(let i=0;i<4;i++) {
+      const page=await reader.read(parseLogQuery({since,tail:'1000'},[]));
+      seen.push(...page.entries.map(e=>Number(e.message.match(/^event (\d+)/)![1])));
+      since=page.nextSince!;
+    }
+    expect(seen).toEqual(range(1,12));
+  });
+
+  it('resumes after the scan cap without losing a later matching line', async () => {
+    write('gateway.log',[rec(0)]);
+    const reader=new GatewayLogReader(dir,()=>0);
+    const initial=await reader.read(parseLogQuery({},[]));
+    const pad='x'.repeat(60*1024);
+    fs.appendFileSync(path.join(dir,'gateway.log'),range(1,151).map(i=>`${rec(i,'info',{message:i===150?'needle':pad})}\n`).join(''));
+    const first=await reader.read(parseLogQuery({since:initial.nextSince!,q:'needle'},[]));
+    expect(first.entries).toEqual([]);
+    expect(first.truncated).toBe(true);
+    const second=await reader.read(parseLogQuery({since:first.nextSince!,q:'needle'},[]));
+    expect(second.entries.map(e=>e.message)).toEqual(['needle']);
+  });
+
+  it('resumes a capped follow across a rotated generation', async () => {
+    write('gateway.log',[rec(0)]);
+    const reader=new GatewayLogReader(dir,()=>1);
+    const initial=await reader.read(parseLogQuery({},[]));
+    fs.appendFileSync(path.join(dir,'gateway.log'),`${rec(1)}\n${rec(2)}\n`);
+    fs.renameSync(path.join(dir,'gateway.log'),path.join(dir,'gateway.log.1'));
+    write('gateway.log',[rec(3),rec(4)]);
+    const first=await reader.read(parseLogQuery({since:initial.nextSince!,tail:'2'},[]));
+    const second=await reader.read(parseLogQuery({since:first.nextSince!,tail:'2'},[]));
+    expect([...first.entries,...second.entries].map(e=>e.message)).toEqual(range(1,5).map(i=>`event ${i}`));
+  });
+
   it('follows a cursor across a rotation, and flags a gap once its file is gone', async () => {
     write('gateway.log', range(0, 3).map((i) => rec(i)));
     const reader = new GatewayLogReader(dir, () => 1);

@@ -239,6 +239,17 @@ describe('AppRuntimeStats', () => {
     expect(res.apps[0].containers.find((c) => c.service === 'web')!.cpuPercent).toBe(1.8);
   });
 
+  it('marks only the app whose running container has no stats row', async () => {
+    const rows = [inspectRow('aaa111aaa111aaa1', 'n8n', 'web'), inspectRow('bbb222bbb222bbb2', 'other', 'web')];
+    const d = fakeDocker(rows, [STATS[0]]);
+    const stats = new AppRuntimeStats(source([entry('n8n'), entry('other')]), d.run, () => NOW);
+    const res = await stats.all();
+    expect(res.degraded).toEqual(['stats']);
+    expect(res.apps.find((a) => a.name === 'n8n')?.degraded).toBeUndefined();
+    expect(res.apps.find((a) => a.name === 'other')?.degraded).toEqual(['stats']);
+    expect((await stats.one('other'))?.degraded).toEqual(['stats']);
+  });
+
   it('counts only the images of installed apps, not other compose stacks (#724 review)', async () => {
     const rows = [...ROWS.slice(0, 3), { ...inspectRow('eee555eee555eee5', 'other-stack', 'cache'), Image: 'sha256:img-foreign' }];
     const d = fakeDocker(rows, STATS);

@@ -48,6 +48,8 @@ export interface AppStatsEntry {
   status: AppEntry['status'];
   restoring?: true;
   containers: ContainerStats[];
+  /** Live stats are missing for at least one measurable container in this app. */
+  degraded?: Array<'stats'>;
 }
 
 export interface AppsStatsResponse {
@@ -268,7 +270,7 @@ export class AppRuntimeStats {
         live = parseDockerStats(stats.stdout);
         // A non-zero exit (or a cut-off output) that left a measured container without a row
         // means its live fields are null for a reason other than "not running": say so.
-        if ((stats.status !== 0 || stats.truncated) && runningIds.some((id) => !statsFor(live, id))) degraded.push('stats');
+        if (runningIds.some((id) => !statsFor(live, id))) degraded.push('stats');
       } catch {
         // `docker stats` is the slowest call; when it times out, ps and inspect still
         // answered, so state, health and uptime stay real and only the live fields are null.
@@ -285,6 +287,7 @@ export class AppRuntimeStats {
       engine: 'ok',
       apps: apps.map((app) => ({
         ...this.entryBase(app),
+        ...(containers.some((c) => c.project === app.name && measurable(c) && !statsFor(live, c.id)) ? { degraded: ['stats' as const] } : {}),
         containers: containers
           .filter((c) => c.project === app.name)
           .sort((a, b) => a.name.localeCompare(b.name))

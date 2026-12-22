@@ -18,3 +18,14 @@ test('combines memory proposals with compaction audit without losing acceptance 
 test('missing audit and optional runner method give an empty report',async()=>{
  const data=await readMemoryActivity(new Map([['agent',{}]]),join(tmpdir(),'no-memory-audit-here'));expect(data.runs).toEqual([]);expect(data.agents).toEqual(['agent']);expect(data.unavailable).toEqual([]);
 });
+test('reads dream and compaction activity after the first hundred runs', async () => {
+ const root=mkdtempSync(join(tmpdir(),'memory-activity-pages-')),workspace=join(root,'workspace'),dir=join(workspace,'.dreaming');mkdirSync(dir,{recursive:true});
+ try {
+  const base=Date.parse('2026-09-17T03:00:00Z');
+  writeFileSync(join(dir,'DREAMS.md'),Array.from({length:105},(_,i)=>`## ${new Date(base+i*1000).toISOString()} — proposed (propose)\n\nrun ${i}\n\n_tokens: 20, sessions: 1_\n`).join('\n'));
+  const compactions=Array.from({length:105},(_,i)=>({id:`compact-${i}`,startedAt:base+i*1000+500,status:'completed',items:[]}));
+  const data=await readMemoryActivity(new Map([['agent',{workspacePath:workspace,sessionCompactionReport:async()=>({runs:compactions,schedule:{enabled:true}})}]]),root,undefined,{limit:210});
+  expect(data.runs.filter(r=>r.kind==='memory_dream')).toHaveLength(105);
+  expect(data.runs.filter(r=>r.kind==='session_compaction')).toHaveLength(105);
+ } finally {rmSync(root,{recursive:true,force:true});}
+});

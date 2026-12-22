@@ -23,9 +23,9 @@ import { isLogLevel, LogLevel, loggingConfig } from '../logger';
  * inode and a hash of its first bytes. A rename keeps both, so the cursor stays
  * valid when the file rotates between two requests; it only expires when that
  * generation is deleted.
- * Follow: `nextSince` is the same kind of cursor naming the end of the newest
- * complete line at response time; passed back as `since`, exactly the lines
- * written after it are returned, with no time-based gap or repeat. `since` also
+ * Follow: `nextSince` is the same kind of cursor naming the end of the last
+ * processed complete line. A capped follow resumes from that line on the next
+ * request, without skipping pending entries. `since` also
  * accepts an RFC 3339 time (inclusive).
  *
  * Rotation during a request: every generation is opened first and the names are
@@ -215,6 +215,36 @@ interface Generation { file: string; ino: number; head: Buffer; headId: string; 
 /** One line read backwards, with the byte offset where it starts. */
 interface BackLine { text: string; start: number; tooLong: boolean }
 
+/** Complete newline-terminated lines in file order, stopping at the shared byte budget. */
+async function* readForwards(fd: FileHandle, start: number, end: number, budget: { left: number }): AsyncGenerator<{ text: string; end: number; tooLong: boolean }> {
+  let pos = start;
+  let carry = Buffer.alloc(0);
+  let tooLong = false;
+  while (pos < end && budget.left > 0) {
+    const len = Math.min(CHUNK, end - pos, budget.left);
+    const buf = Buffer.alloc(len);
+    if ((await fd.read(buf, 0, len, pos)).bytesRead !== len) throw new LogChangedError();
+    budget.left -= len;
+    let from = 0;
+    for (let i = 0; i < len; i++) {
+      if (buf[i] !== 10) continue;
+      const piece = buf.subarray(from, i);
+      const long = tooLong || carry.length + piece.length > MAX_LINE_BYTES;
+      const text = long ? '' : Buffer.concat([carry, piece]).toString('utf8');
+      yield { text, end: pos + i + 1, tooLong: long };
+      carry = Buffer.alloc(0);
+      tooLong = false;
+      from = i + 1;
+    }
+    const rest = buf.subarray(from);
+    if (carry.length + rest.length > MAX_LINE_BYTES) {
+      carry = Buffer.alloc(0);
+      tooLong = true;
+    } else if (!tooLong) carry = Buffer.concat([carry, rest]);
+    pos += len;
+  }
+}
+
 /**
  * Yield the complete lines of `fd` that end at or before `end`, newest first, until
  * `budget.left` bytes have been read. Stops early (leaving `budget.left` at 0) when
@@ -350,7 +380,8 @@ export class GatewayLogReader {
   private async readSnapshot(query: LogQuery, gens: Generation[]): Promise<LogQueryResponse> {
     const headEnd = gens.length > 0 ? await completeEnd(gens[0].fd, gens[0].size) : 0;
     const nextSince = gens.length > 0 ? encodeCursor(posIn(gens[0], headEnd)) : (query.sinceRaw ?? null);
-    const following = query.since !== undefined || query.after !== undefined;
+    if (query.after) return this.readFollow(query, gens);
+    const following = query.since !== undefined;
     let startGen = 0;
     let startOffset = headEnd;
     if (query.before) {
@@ -368,24 +399,17 @@ export class GatewayLogReader {
     let truncated = false;
     let cursor: FilePos | null = null;
     let exhausted = true;
-    let reachedAfter = false;
 
     outer:
     for (let g = startGen; g < gens.length; g++) {
       const gen = gens[g];
       const end = g === startGen ? startOffset : gen.size;
-      // In follow-by-cursor mode, lines of the cursor's file that start before its offset were already returned.
-      const floor = query.after && names(query.after, gen) ? query.after.offset : undefined;
-      if (floor !== undefined) reachedAfter = true;
       cursor = posIn(gen, end);
       for await (const line of readBackwards(gen.fd, end, budget)) {
-        const seen = floor !== undefined && line.start < floor;
-        const entry: LogEntryOut | null = seen
-          ? null
-          : line.tooLong
-            ? { ts: null, level: null, message: `«line over ${MAX_LINE_BYTES} bytes omitted»` }
-            : toEntry(line.text);
-        const older = seen || (query.since !== undefined && entry !== null && entry.ts !== null && Date.parse(entry.ts) < query.since);
+        const entry: LogEntryOut = line.tooLong
+          ? { ts: null, level: null, message: `«line over ${MAX_LINE_BYTES} bytes omitted»` }
+          : toEntry(line.text);
+        const older = query.since !== undefined && entry.ts !== null && Date.parse(entry.ts) < query.since;
         if (collected.length >= query.tail) {
           // The page is full; this line only tells whether anything older is left.
           // In follow mode, a line newer than the cursor that did not fit is a gap.
@@ -393,7 +417,7 @@ export class GatewayLogReader {
           if (following) truncated = !older;
           break outer;
         }
-        if (older || entry === null) {
+        if (older) {
           exhausted = true;
           break outer;
         }
@@ -412,13 +436,12 @@ export class GatewayLogReader {
         }
         cursor = posIn(gen, line.start);
       }
-      if (budget.left <= 0 && cursor.offset > (floor ?? 0)) {
+      if (budget.left <= 0 && cursor.offset > 0) {
         // Scan cap hit mid-file: more may be older; the cursor resumes there.
         truncated = true;
         exhausted = false;
         break outer;
       }
-      if (floor !== undefined) break; // older files hold only lines already returned
       if (budget.left <= 0 && g < gens.length - 1) {
         truncated = true;
         exhausted = false;
@@ -426,8 +449,6 @@ export class GatewayLogReader {
         break;
       }
     }
-    // Following a cursor whose file has since been deleted by rotation: lines between it and the oldest file are lost.
-    if (query.after && !reachedAfter && exhausted) truncated = true;
 
     collected.reverse();
     return {
@@ -438,6 +459,45 @@ export class GatewayLogReader {
       truncated,
       redacted: true,
     };
+  }
+
+  private async readFollow(query: LogQuery, gens: Generation[]): Promise<LogQueryResponse> {
+    if (gens.length === 0) return {source:query.source,entries:[],nextBefore:null,nextSince:query.sinceRaw??null,truncated:true,redacted:true};
+    const named=gens.findIndex(g=>names(query.after!,g));
+    const startGen=named<0 ? gens.length-1 : named;
+    let truncated=named<0;
+    let cursor=named<0 ? posIn(gens[startGen],0) : query.after!;
+    const entries:LogEntryOut[]=[];
+    const budget={left:LOG_QUERY_MAX_SCAN_BYTES};
+    let bytes=0;
+    for(let g=startGen;g>=0;g--) {
+      const gen=gens[g];
+      const end=await completeEnd(gen.fd,gen.size);
+      let start=g===startGen && named>=0 ? query.after!.offset : 0;
+      if(start>end) {start=0;truncated=true;}
+      cursor=posIn(gen,start);
+      for await(const line of readForwards(gen.fd,start,end,budget)) {
+        const entry=line.tooLong ? {ts:null,level:null,message:`«line over ${MAX_LINE_BYTES} bytes omitted»`} as LogEntryOut : toEntry(line.text);
+        const matches=(!query.level || (entry.level!==null && LEVEL_RANK[entry.level]>=LEVEL_RANK[query.level])) &&
+          (!query.q || `${entry.message} ${entry.data===undefined?'':JSON.stringify(entry.data)}`.toLowerCase().includes(query.q));
+        if(matches) {
+          const size=Buffer.byteLength(JSON.stringify(entry),'utf8')+1;
+          if(entries.length>=query.tail || bytes+size>LOG_QUERY_MAX_RESPONSE_BYTES) {
+            truncated=true;
+            return {source:query.source,entries,nextBefore:null,nextSince:encodeCursor(cursor),truncated,redacted:true};
+          }
+          entries.push(entry);
+          bytes+=size;
+        }
+        cursor=posIn(gen,line.end);
+      }
+      if(budget.left<=0 && cursor.offset<end) {
+        truncated=true;
+        break;
+      }
+      if(budget.left<=0 && g>0) {truncated=true;break;}
+    }
+    return {source:query.source,entries,nextBefore:null,nextSince:encodeCursor(cursor),truncated,redacted:true};
   }
 }
 

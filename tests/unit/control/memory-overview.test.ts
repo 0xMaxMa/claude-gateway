@@ -69,7 +69,7 @@ describe('GET /api/v1/agents/:agentId/memory-overview', () => {
     { id: uuid(4), startedAt: NOW - 30 * 86_400_000, endedAt: null, status: 'completed', summary: 'old', items: [] },
   ];
 
-  function setup(opts: { pendingThrows?: boolean; disabled?: boolean } = {}) {
+  function setup(opts: { pendingThrows?: boolean; disabled?: boolean; activityRuns?: typeof runs } = {}) {
     const reads: Array<{ op: string; options: Record<string, unknown> }> = [];
     const agents = new Map<string, OverviewAgent>([
       ['alpha', { workspacePath: path.join(root, 'alpha'), getDashboardSource: () => ({ filename: '/agents/alpha/orchestration.db', enabled: !opts.disabled }) }],
@@ -78,7 +78,7 @@ describe('GET /api/v1/agents/:agentId/memory-overview', () => {
     const reader = {
       read: async (op: 'compaction' | 'pending', _filename: string, options: Record<string, unknown>) => {
         reads.push({ op, options });
-        if (op === 'compaction') return runs;
+        if (op === 'compaction') return opts.activityRuns ?? runs;
         if (opts.pendingThrows) throw new Error('Dashboard reader unavailable');
         return { tasks: [{ taskId: 't1', sessionId: 's1', title: 'rotate token=abcdef123456', state: 'running', updatedAt: new Date(NOW).toISOString() }], questions: [{ taskId: 't1', sessionId: 's1', questionId: 'q', prompt: 'paste Authorization: Basic dXNlcjpwYXNz?', askedAt: new Date(NOW).toISOString() }], truncated: false };
       },
@@ -123,6 +123,21 @@ describe('GET /api/v1/agents/:agentId/memory-overview', () => {
       cursor = page.body.activity.nextBefore;
     }
     expect(seen).toEqual([uuid(2), uuid(1), uuid(3), uuid(4)]);
+  });
+
+  it('pages beyond a hundred compactions without gaps', async () => {
+    const activityRuns=Array.from({length:105},(_,i)=>({id:uuid(i+10),startedAt:NOW-i*1000,endedAt:NOW-i*1000,status:'completed',summary:'ok',items:[]}));
+    const {app}=setup({activityRuns});
+    const seen:string[]=[];
+    let before:string|null=null;
+    do {
+      const pageUrl: string=`/api/v1/agents/alpha/memory-overview?range=all&limit=20${before?`&before=${before}`:''}`;
+      const res=await request(app).get(pageUrl).set('X-Api-Key','admin-key');
+      expect(res.status).toBe(200);
+      seen.push(...res.body.activity.runs.map((r:{id:string})=>r.id));
+      before=res.body.activity.nextBefore;
+    } while(before);
+    expect(seen).toEqual(activityRuns.map(r=>r.id));
   });
 
   it('scopes pending work to the principal of a non-admin key', async () => {

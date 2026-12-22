@@ -198,6 +198,18 @@ describe('ContainerLogs.tail', () => {
     expect(p3.lines).toEqual([]);
   });
 
+  it('keeps following beyond 64 same-instant entries, including identical redacted text', async () => {
+    const t = '2026-12-15T08:59:58.000000001Z';
+    const first = `${Array.from({ length: 65 }, () => `${t} token=abcdef123456\n`).join('')}`;
+    const p1 = await new ContainerLogs(fakeDocker({ stdout: first }).run).tail('n8n', { tail: 100 });
+    const p2 = await new ContainerLogs(fakeDocker({ stdout: `${first}${t} token=abcdef123456\n` }).run)
+      .tail('n8n', { tail: 100, since: p1.nextSince! });
+    expect(p2.lines.map((l) => l.text)).toEqual(['token=«redacted»']);
+    const p3 = await new ContainerLogs(fakeDocker({ stdout: `${first}${t} token=abcdef123456\n` }).run)
+      .tail('n8n', { tail: 100, since: p2.nextSince! });
+    expect(p3.lines).toEqual([]);
+  });
+
   it('redacts a whole line before cutting it, so the head of a token at the cut is not shown (#724 review)', async () => {
     const token = 'T0k3nAbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
     // The token starts 19 bytes before the per-line cap: cut first, only 19 chars would remain, under the 32-char rule.
