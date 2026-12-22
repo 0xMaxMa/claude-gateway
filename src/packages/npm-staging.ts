@@ -1,3 +1,5 @@
+import { acquireUpdateLock } from './npm-update-lock';
+export { acquireUpdateLock } from './npm-update-lock';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join, resolve, sep } from 'path';
@@ -113,75 +115,6 @@ export function probePackageDir(packageDir: string, packageName: string, binName
     }
   }
   return version;
-}
-
-const LOCK_NAME = '.claude-gateway-update.lock';
-/** A lock file with no readable pid this old is a leftover, not a starting owner. */
-const PIDLESS_LOCK_GRACE_MS = 60_000;
-
-/** An exclusive lock for the claude-code recovery, shared by the API and the
- *  CLI (the API's in-process flag cannot see a CLI run). Returns a release
- *  function, or null when another live process holds it. */
-export function acquireUpdateLock(npmRoot: string): (() => void) | null {
-  const lockFile = join(npmRoot, LOCK_NAME);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(lockFile, String(process.pid), { flag: 'wx' });
-      return () => {
-        try {
-          rmSync(lockFile, { force: true });
-        } catch {
-          // A lock that cannot be removed is reported by the next caller.
-        }
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      if (attempt > 0) return null;
-      const seen = readLock(lockFile);
-      if (!seen.stale) return null;
-      // Take the stale lock over by renaming it to a name only this process
-      // uses, then check it is still the lock judged stale. If a concurrent
-      // caller replaced it in between, put theirs back and back off.
-      const claimed = `${lockFile}.stale-${process.pid}-${Date.now()}`;
-      try {
-        renameSync(lockFile, claimed);
-      } catch {
-        return null;
-      }
-      const taken = readLock(claimed);
-      if (taken.content !== seen.content) {
-        try {
-          renameSync(claimed, lockFile);
-        } catch {
-          // The other caller's lock is gone either way; it re-checks on release.
-        }
-        return null;
-      }
-      rmSync(claimed, { force: true });
-    }
-  }
-  return null;
-}
-
-function readLock(lockFile: string): { content: string | null; stale: boolean } {
-  let content: string;
-  let mtimeMs: number;
-  try {
-    content = readFileSync(lockFile, 'utf-8').trim();
-    mtimeMs = statSync(lockFile).mtimeMs;
-  } catch {
-    return { content: null, stale: false };
-  }
-  const pid = Number(content);
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return { content, stale: Date.now() - mtimeMs > PIDLESS_LOCK_GRACE_MS };
-  }
-  try {
-    process.kill(pid, 0);
-    return { content, stale: false };
-  } catch (err) {
-    return { content, stale: (err as NodeJS.ErrnoException).code === 'ESRCH' };
-  }
 }
 
 export type RecoveryResult = { error: string } | { error: null; version: string };
