@@ -112,6 +112,26 @@ describe('GET /api/v1/agents/:agentId/memory-overview', () => {
     expect(reads.find((r) => r.op === 'pending')!.options).toEqual({ owner: null });
   });
 
+  it('redacts full dream and compaction summaries before applying the display limit', async () => {
+    const token = 'T0k3nAbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+    const summary = 'x '.repeat(190) + token;
+    const dir = path.join(root, 'alpha', '.dreaming');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'DREAMS.md'), `## ${new Date(NOW).toISOString()} — completed (auto)\n\n${summary}\n`);
+    const compaction = { ...runs[0], summary };
+    const { app } = setup({ activityRuns: [compaction] });
+    const res = await request(app).get('/api/v1/agents/alpha/memory-overview').set('X-Api-Key', 'scoped-key');
+    expect(res.status).toBe(200);
+    expect(res.body.activity.runs).toHaveLength(2);
+    for (const run of res.body.activity.runs) {
+      expect(run.summary).not.toContain(token.slice(0, 20));
+      expect(run.summary).toContain('«redacted-token»');
+      expect(run.summary.length).toBeLessThanOrEqual(400);
+    }
+    // Redaction must not mutate the cached source records.
+    expect(compaction.summary).toBe(summary);
+  });
+
   it('pages with an opaque cursor that handles equal start times', async () => {
     const { app } = setup();
     const first = await request(app).get('/api/v1/agents/alpha/memory-overview?limit=1&range=all').set('X-Api-Key', 'admin-key');

@@ -369,6 +369,27 @@ describe('GatewayLogReader', () => {
     expect(res.entries[res.entries.length - 1].message.startsWith('event 399 ')).toBe(true);
   });
 
+  it.each([8 * 1024 * 1024 + 10, 9 * 1024 * 1024, 17 * 1024 * 1024])('pages backwards through a %i-byte line without repeating cursors or exposing fragments', async (bytes) => {
+    write('gateway.log', [rec(0), 'x'.repeat(bytes), rec(1)]);
+    const reader = new GatewayLogReader(dir, () => 1);
+    const seen: string[] = [];
+    const cursors = new Set<string>();
+    let before: string | null = null;
+    for (let page = 0; page < 5; page++) {
+      const result = await reader.read(parseLogQuery(before ? { before } : {}, []));
+      seen.unshift(...result.entries.map((entry) => entry.message));
+      before = result.nextBefore;
+      if (!before) break;
+      expect(result.truncated).toBe(true);
+      expect(cursors.has(before)).toBe(false);
+      cursors.add(before);
+      // The cursor also survives the generation being renamed between pages.
+      if (page === 0) fs.renameSync(path.join(dir, 'gateway.log'), path.join(dir, 'gateway.log.1'));
+    }
+    expect(before).toBeNull();
+    expect(seen).toEqual(['event 0', '«line over 65536 bytes omitted»', 'event 1']);
+  });
+
   it('replaces an oversized line with a placeholder instead of reading it', async () => {
     write('gateway.log', [rec(0), 'z '.repeat(40 * 1024), rec(1)]);
     const res = await new GatewayLogReader(dir, () => 0).read(parseLogQuery({}, []));

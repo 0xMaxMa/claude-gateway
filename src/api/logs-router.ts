@@ -214,7 +214,7 @@ export function toEntry(line: string): LogEntryOut {
 interface Generation { file: string; ino: number; head: Buffer; headId: string; size: number; fd: FileHandle }
 
 /** One line read backwards, with the byte offset where it starts. */
-interface BackLine { text: string; start: number; tooLong: boolean }
+interface BackLine { text: string; start: number; tooLong: boolean; partial?: boolean }
 
 /** Complete newline-terminated lines in file order, stopping at the shared byte budget. */
 async function* readForwards(fd: FileHandle, start: number, end: number, budget: { left: number }, skip = false): AsyncGenerator<{ text: string; end: number; tooLong: boolean; partial?: boolean }> {
@@ -256,10 +256,10 @@ async function* readForwards(fd: FileHandle, start: number, end: number, budget:
  * `budget.left` bytes have been read. Stops early (leaving `budget.left` at 0) when
  * the budget runs out; the last yielded `start` is then where the next read resumes.
  */
-async function* readBackwards(fd: FileHandle, end: number, budget: { left: number }): AsyncGenerator<BackLine> {
+async function* readBackwards(fd: FileHandle, end: number, budget: { left: number }, skip = false): AsyncGenerator<BackLine> {
   let pos = end;
   let carry: Buffer = Buffer.alloc(0);
-  let carryTooLong = false;
+  let carryTooLong = skip;
   while (pos > 0 && budget.left > 0) {
     const len = Math.min(CHUNK, pos, budget.left);
     pos -= len;
@@ -292,6 +292,10 @@ async function* readBackwards(fd: FileHandle, end: number, budget: { left: numbe
   if (pos === 0 && (carry.length > 0 || carryTooLong)) {
     const tooLong = carryTooLong || carry.length > MAX_LINE_BYTES;
     yield { text: tooLong ? '' : carry.toString('utf8'), start: 0, tooLong };
+  } else if (pos > 0 && budget.left === 0 && carryTooLong) {
+    // Save progress through an oversized line without returning a fragment. The
+    // next page emits its placeholder only after reaching the start of the line.
+    yield { text: '', start: pos, tooLong: true, partial: true };
   }
 }
 
@@ -410,8 +414,15 @@ export class GatewayLogReader {
     for (let g = startGen; g < gens.length; g++) {
       const gen = gens[g];
       const end = g === startGen ? startOffset : gen.size;
-      cursor = posIn(gen, end);
-      for await (const line of readBackwards(gen.fd, end, budget)) {
+      const skip = g === startGen && !!query.before?.skip;
+      cursor = posIn(gen, end, skip);
+      for await (const line of readBackwards(gen.fd, end, budget, skip)) {
+        if (line.partial) {
+          cursor = posIn(gen, line.start, true);
+          truncated = true;
+          exhausted = false;
+          break outer;
+        }
         const entry: LogEntryOut = line.tooLong
           ? { ts: null, level: null, message: `«line over ${MAX_LINE_BYTES} bytes omitted»` }
           : toEntry(line.text);

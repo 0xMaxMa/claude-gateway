@@ -156,10 +156,12 @@ export function createMemoryOverviewRouter(deps: MemoryOverviewDeps): Router {
         range,
         activity: {
           runs: page.map((run) => {
-            const s: Record<string, unknown> = activitySummary(run);
-            // Free-text fields only: ids (UUIDs) must survive, and the long-token rule would mask them.
-            for (const key of FREE_TEXT_FIELDS) if (typeof s[key] === 'string') s[key] = redactLine(s[key] as string);
-            return s;
+            // Redact full values before activitySummary cuts them: a token fragment at
+            // the display boundary may be too short for the redaction rules to recognise.
+            // Copy the record so cached activity stays unchanged. Ids must survive.
+            const safeRun = { ...run };
+            for (const key of FREE_TEXT_FIELDS) if (typeof safeRun[key] === 'string') safeRun[key] = redactLine(safeRun[key]);
+            return activitySummary(safeRun);
           }),
           nextBefore: inRange.length > limit && last ? encodeCursor({ s: last.startedAt, i: String(last.id) }) : null,
           unavailable: activity.unavailable,
