@@ -1,4 +1,4 @@
-import { redactLine, redactValue, isSecretKeyName } from '../../src/cli/redact';
+import { redactLine, redactLines, redactValue, isSecretKeyName } from '../../src/cli/redact';
 import { selectDiagnosticLines } from '../../src/cli/commands/debug-bundle';
 
 describe('cli redact redactLine', () => {
@@ -223,4 +223,56 @@ describe('PR #724 review fixes: credential field names past the depth limit', ()
     const out = redactValue({ a: { b: { c: { d: ['one', 'two'] } } } }) as { a: { b: { c: { d: string } } } };
     expect(JSON.parse(out.a.b.c.d)).toEqual(['one', 'two']);
   });
+});
+
+
+describe('multi-line credential values (#726)', () => {
+  it.each(['Authorization', 'Proxy-Authorization', 'Cookie', 'Set-Cookie'])('masks all lines of a quoted %s value', (header) => {
+    const input = `${header}: "first-part\r\nsecond-part\nthird-part"\nnext: visible`;
+    const result = redactLine(input);
+    for (const secret of ['first-part', 'second-part', 'third-part']) expect(result).not.toContain(secret);
+    expect(result).toContain('next: visible');
+    expect(result.split('\n')).toHaveLength(input.split('\n').length);
+    expect(redactLines(input.split('\n')).join('\n')).toBe(result);
+  });
+
+  it('masks unterminated quoted values through the end of the supplied batch', () => {
+    expect(redactLines(['Cookie: "first-part', 'second-part', 'third-part']).join('\n'))
+      .not.toMatch(/first-part|second-part|third-part/);
+    expect(redactLines([])).toEqual([]);
+  });
+
+  it('masks concatenated quoted strings from util.inspect', () => {
+    const input = "{ authorization: 'Basic first-part' +\n  'second-part' +\n  \"third-part\", host: 'visible' }";
+    const result = redactLine(input);
+    for (const secret of ['first-part', 'second-part', 'third-part']) expect(result).not.toContain(secret);
+    expect(result).toContain("host: 'visible'");
+  });
+
+  it('masks folded plain HTTP headers but preserves the next header', () => {
+    const result = redactLine('Authorization: Basic first-part\r\n second-part\r\n\tthird-part\r\nHost: visible');
+    for (const secret of ['first-part', 'second-part', 'third-part']) expect(result).not.toContain(secret);
+    expect(result).toContain('Host: visible');
+  });
+
+  it('redacts before diagnostic line selection can remove the opening header', () => {
+    expect(selectDiagnosticLines('Cookie: "first-part\nERROR second-part\nthird-part"').join('\n')).not.toContain('second-part');
+  });
+});
+
+
+it('keeps batch entry boundaries when entries contain newlines or CLI options', () => {
+  const result = redactLines(['Cookie: "first-part\nsecond-part', 'third-part"', '--token', 'visible']);
+  expect(result).toHaveLength(4);
+  expect(result[0].split('\n')).toHaveLength(2);
+  expect(result[1]).not.toContain('third-part');
+  expect(result[3]).toBe('visible');
+});
+
+it('handles an actual util.inspect wrapped header value', () => {
+  const { inspect } = require('util') as typeof import('util');
+  const input = inspect({ cookie: 'sid=first-part\nsecond-part\nthird-part', host: 'visible' }, { breakLength: 10 });
+  const result = redactLine(input);
+  for (const secret of ['first-part', 'second-part', 'third-part']) expect(result).not.toContain(secret);
+  expect(result).toContain('visible');
 });

@@ -39,7 +39,7 @@ export function redactUntrustedItem(item: string): string {
 const CREDENTIAL_HEADER = /\b(proxy-authorization|authorization|set-cookie|cookie)(\\?["'])?(\s*[:=]\s*)/gi;
 
 /**
- * End of a value that opened with `quote`: the matching unescaped quote, or the end of the line.
+ * End of a value that opened with `quote`: the matching unescaped quote, or the end of the supplied text.
  * Escapes are parsed, so an escaped quote inside the value never ends it early:
  * - `"…"` and `'…'`: a backslash escapes the next character (`"a\"b"`, `'a\'b'`).
  * - `\"…\"` (a JSON string inside a JSON string): each outer escape pair decodes to one inner
@@ -52,7 +52,6 @@ function quotedValueEnd(line: string, from: number, quote: string): number {
     let innerEscape = false;
     for (let j = from; j < line.length; j++) {
       const ch = line[j];
-      if (ch === '\n' || ch === '\r') return j;
       if (ch !== '\\') {
         innerEscape = false;
         continue;
@@ -68,7 +67,6 @@ function quotedValueEnd(line: string, from: number, quote: string): number {
   }
   for (let j = from; j < line.length; j++) {
     const ch = line[j];
-    if (ch === '\n' || ch === '\r') return j;
     if (ch === '\\') {
       j++;
       continue;
@@ -76,6 +74,39 @@ function quotedValueEnd(line: string, from: number, quote: string): number {
     if (ch === quote) return j;
   }
   return line.length;
+}
+
+/** Consume the quoted string concatenations emitted by util.inspect, using only string syntax. */
+function quotedHeaderEnd(text: string, from: number, quote: string): number {
+  let end = quotedValueEnd(text, from, quote);
+  while (end < text.length) {
+    let next = end + quote.length;
+    while (next < text.length && /\s/.test(text[next])) next++;
+    if (text[next] !== '+') break;
+    next++;
+    while (next < text.length && /\s/.test(text[next])) next++;
+    const open = ['\\"', '"', "'"].find((q) => text.startsWith(q, next));
+    if (!open) break;
+    quote = open;
+    end = quotedValueEnd(text, next + open.length, open);
+  }
+  return end;
+}
+
+/** End of a plain HTTP header, including obsolete folded lines beginning with SP or HTAB. */
+function plainHeaderEnd(text: string, from: number): number {
+  let end = lineEnd(text, from);
+  while (end < text.length) {
+    const next = end + (text.startsWith('\r\n', end) ? 2 : 1);
+    if (text[next] !== ' ' && text[next] !== '\t') break;
+    end = lineEnd(text, next);
+  }
+  return end;
+}
+
+/** Keep line boundaries so a batch can still be mapped back to its original log entries. */
+function maskedValue(value: string): string {
+  return '«redacted»' + (value.match(/\r\n|\r|\n/g) ?? []).map((nl) => nl + '«redacted»').join('');
 }
 
 /** End of an unquoted value: the end of the line. */
@@ -87,8 +118,8 @@ function lineEnd(line: string, from: number): number {
 /**
  * Mask the whole value of Authorization / Proxy-Authorization / Cookie / Set-Cookie, whatever
  * the scheme (Basic, Bearer, Digest, Token…) and whether it appears as a plain header line
- * (`Authorization: Basic …` — masked to the end of the line) or as a quoted JSON / quoted
- * value (`"authorization":"Basic …"` — masked to the closing quote, escapes honoured).
+ * (`Authorization: Basic …` — including folded continuation lines) or as a quoted JSON / quoted
+ * value (`"authorization":"Basic …"` — masked across newlines to the closing quote, escapes honoured).
  */
 export function redactCredentialHeaders(line: string): string {
   let out = '';
@@ -98,22 +129,37 @@ export function redactCredentialHeaders(line: string): string {
     let start = m.index + m[0].length;
     const open = ['\\"', '"', "'"].find((q) => line.startsWith(q, start)) ?? '';
     start += open.length;
-    const end = open ? quotedValueEnd(line, start, open) : lineEnd(line, start);
-    out += line.slice(last, start) + '«redacted»';
+    const end = open ? quotedHeaderEnd(line, start, open) : plainHeaderEnd(line, start);
+    out += line.slice(last, start) + maskedValue(line.slice(start, end));
     last = end;
     CREDENTIAL_HEADER.lastIndex = Math.max(end, start);
   }
   return out + line.slice(last);
 }
 
-export function redactLine(line: string): string {
-  let out = redactCredentialHeaders(line);
+function redactTokens(text: string): string {
+  let out = text;
   for (const [re, repl] of RULES) out = out.replace(re, repl);
   return out;
 }
 
+export function redactLine(line: string): string {
+  return redactTokens(redactCredentialHeaders(line));
+}
+
+/** Redact a complete batch while preserving entry count, including entries containing newlines. */
 export function redactLines(lines: string[]): string[] {
-  return lines.map(redactLine);
+  if (lines.length === 0) return [];
+  // Header parsing spans entries; the remaining rules run per entry so they
+  // cannot consume a separator and shift Docker timestamps or job-log indices.
+  const safe = redactCredentialHeaders(lines.join('\n')).split('\n');
+  let offset = 0;
+  return lines.map((line) => {
+    const count = line.split('\n').length;
+    const value = safe.slice(offset, offset + count).join('\n');
+    offset += count;
+    return redactTokens(value);
+  });
 }
 
 /** Words that name a credential wherever they appear in a field name, in any case style. */

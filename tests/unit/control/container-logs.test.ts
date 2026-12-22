@@ -371,3 +371,13 @@ describe('GET /api/v1/apps/:name/logs', () => {
     expect(down.body.error).toBe('logs_unavailable');
   });
 });
+
+
+it('redacts a multi-line credential before capping container lines, preserving timestamps (#726)', () => {
+  const t = '2026-12-15T08:59:58.000000001Z';
+  const lines = parseDockerLogLines(`${t} Cookie: "first-part\n${t} second-part"\n${t} visible\n`, 'stdout');
+  expect(lines).toHaveLength(3);
+  expect(lines.every(line => line.ts === '2026-12-15T08:59:58.000Z')).toBe(true);
+  expect(JSON.stringify(lines.map(line => line.text))).not.toContain('second-part');
+  expect(lines[2].text).toBe('visible');
+});

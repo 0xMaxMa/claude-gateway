@@ -46,3 +46,21 @@ describe('createBoundedRun', () => {
     expect(res).toEqual({ stdout: 'a\nb\n', stderr: '', status: 0, truncated: false });
   });
 });
+
+
+describe('tail buffer line boundaries (#727)', () => {
+  it.each([['old\nkeep\n', 5, 'keep\n'], ['old\nkeep\n', 4, ''], ['old\nkeep\n', 6, 'keep\n']])(
+    'retains only whole lines for %s with a %i-byte cap', async (input, maxBytes, expected) => {
+      const script = 'process.stdout.write(process.argv[1]); process.stderr.write(process.argv[1])';
+      const result = await run(['-e', script, String(input)], { timeoutMs: 10_000, maxBytes: Number(maxBytes), keep: 'tail' });
+      expect(result).toEqual({ stdout: expected, stderr: expected, status: 0, truncated: true });
+    },
+  );
+
+  it('tracks boundaries across successive chunks and UTF-8 byte cuts', async () => {
+    const script = 'process.stdout.write("old\\n"); setTimeout(() => { process.stdout.write("ก\\n"); setTimeout(() => process.stdout.write("keep\\n"), 20); }, 20)';
+    const result = await run(['-e', script], { timeoutMs: 10_000, maxBytes: 5, keep: 'tail' });
+    expect(result.stdout).toBe('keep\n');
+    expect(result.truncated).toBe(true);
+  });
+});

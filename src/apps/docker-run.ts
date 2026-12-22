@@ -41,6 +41,7 @@ class TailBuffer {
   private chunks: Buffer[] = [];
   private size = 0;
   dropped = false;
+  private startsAtLineBoundary = true;
   constructor(private readonly max: number) {}
 
   push(chunk: Buffer): void {
@@ -50,6 +51,7 @@ class TailBuffer {
       const over = this.size - this.max;
       const first = this.chunks[0];
       this.dropped = true;
+      this.startsAtLineBoundary = first[Math.min(first.length, over) - 1] === 10;
       if (first.length <= over) {
         this.chunks.shift();
         this.size -= first.length;
@@ -63,7 +65,7 @@ class TailBuffer {
   /** The kept bytes as text; when the front was dropped, the cut first line is dropped too. */
   text(): string {
     let buf = Buffer.concat(this.chunks);
-    if (this.dropped) {
+    if (this.dropped && !this.startsAtLineBoundary) {
       const nl = buf.indexOf(10);
       buf = nl < 0 ? Buffer.alloc(0) : buf.subarray(nl + 1);
     }

@@ -435,3 +435,11 @@ describe('GET /api/v1/logs', () => {
     expect((await request(app()).get('/api/other')).status).toBe(200);
   });
 });
+
+
+it('redacts multi-line credential values in JSON log messages and data (#726)', () => {
+  const value = 'Cookie: "first-part\nsecond-part"\nnext: visible';
+  const entry = toEntry(JSON.stringify({ message: value, data: { detail: value } }));
+  expect(JSON.stringify(entry)).not.toContain('second-part');
+  expect(entry.message).toContain('next: visible');
+});

@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { redactLine } from '../cli/redact';
+import { redactLines } from '../cli/redact';
 import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
 
 /**
@@ -15,7 +15,7 @@ import { DockerRun, DockerRunResult, defaultDockerRun } from './docker-run';
  * text would be a keyword heuristic, which this repository does not use
  * (AGENTS.md, issue #629).
  *
- * Nothing is cached or persisted; every line passes {@link redactLine}, whole,
+ * Nothing is cached or persisted; every line passes {@link redactLines}, whole,
  * before it is cut to {@link LOGS_MAX_LINE_BYTES} and leaves this module.
  *
  * Over the read cap, the newest lines are kept (`docker logs` prints oldest first,
@@ -199,11 +199,6 @@ function timestampNs(head: string): bigint {
 
 type ParsedLine = ContainerLogLine & { order: number; ns: bigint | null };
 
-/** Redact a whole line, then cap it. */
-function cleanLine(text: string): string {
-  return capLine(redactLine(text));
-}
-
 /** Split `docker logs --timestamps` output into redacted, capped lines tagged with `stream`. */
 export function parseDockerLogLines(text: string, stream: LogStream): ParsedLine[] {
   const out: ParsedLine[] = [];
@@ -215,12 +210,15 @@ export function parseDockerLogLines(text: string, stream: LogStream): ParsedLine
     const head = space > 0 ? row.slice(0, space) : row;
     const ms = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(head) ? Date.parse(head) : NaN;
     if (Number.isNaN(ms)) {
-      out.push({ ts: null, stream, text: cleanLine(row), order, ns: null });
+      out.push({ ts: null, stream, text: row, order, ns: null });
     } else {
-      out.push({ ts: new Date(ms).toISOString(), stream, text: cleanLine(space > 0 ? row.slice(space + 1) : ''), order, ns: timestampNs(head) });
+      out.push({ ts: new Date(ms).toISOString(), stream, text: space > 0 ? row.slice(space + 1) : '', order, ns: timestampNs(head) });
     }
   });
-  return out;
+  // Parse timestamps first so multi-line credential values cannot consume them.
+  // Redact the whole stream batch before applying the per-line display cap.
+  const safe = redactLines(out.map((line) => line.text));
+  return out.map((line, i) => ({ ...line, text: capLine(safe[i] ?? '«redacted»') }));
 }
 
 interface AppContainer { id: string; service: string }
