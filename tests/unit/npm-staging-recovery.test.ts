@@ -28,6 +28,7 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  utimesSync,
 } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
@@ -390,6 +391,15 @@ describe('runNativeUpdate on an npm-global claude-code with a stale staging dir 
     } finally {
       release?.();
     }
+  });
+
+  (process.platform === 'linux' ? it : it.skip)('recovers a legacy lock after its PID has been reused by a live process', () => {
+    writePackage(mainDir, '1.0.0', true);
+    const lockFile = join(npmRoot, '.claude-gateway-update.lock');
+    writeFileSync(lockFile, String(process.pid));
+    utimesSync(lockFile, new Date(0), new Date(0));
+    expect(runNativeUpdateInSandbox()).toEqual({ error: null, version: '1.0.1' });
+    expect(installCalls()).toBe(1);
   });
 
   it('AC7: a lock left by a dead process is taken over; a fresh pid-less lock is not', () => {
